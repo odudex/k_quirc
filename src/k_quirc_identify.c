@@ -739,19 +739,123 @@ ALWAYS_INLINE void binarize_row(quirc_pixel_t *row, int w, const uint8_t *t) {
   binarize_span(row + tail, w - tail, cell[blocks]);
 }
 
-/* Interpolate t_local across empty blocks, then binarize every row.  When
- * `cands` is non-NULL, even rows are scanned for finder candidates right after
- * binarization while the row is still hot in L1D cache. */
+/* Sample each mesh block's 1/64th light and dark tails into local_bin/dark_bin.
+ * When center_hist is non-NULL, the central Otsu histogram is accumulated from
+ * the same pixel loads in a single pass. */
+ALWAYS_INLINE void
+measure_white_level_blocks(const struct k_quirc *q, int gx, int gy, int bw,
+                           int bh, uint8_t *local_bin, uint8_t *dark_bin,
+                           uint32_t *center_hist, uint32_t *center_samples) {
+  int w = q->w;
+  int h = q->h;
+  const quirc_pixel_t *pixels = q->pixels;
+  int margin_x = (int)(w * K_QUIRC_THRESHOLD_MARGIN);
+  int margin_y = (int)(h * K_QUIRC_THRESHOLD_MARGIN);
+  int cx1 = w - margin_x;
+  int cy1 = h - margin_y;
+
+  /* A block's bins are 16 bits wide.  Derived from the image a block is 160
+   * pixels a side at most and takes under 3,000 samples, but a fixed grid of
+   * one block makes it the whole frame, and past 768 pixels a side every third
+   * pixel of an evenly lit page wraps a bin.  Such blocks are sampled more
+   * sparsely: the tails wanted are of a 64th of the samples, however many. */
+  int step = THRESHOLD_SAMPLE_STEP;
+  while (((bw + step - 1) / step) * ((bh + step - 1) / step) > UINT16_MAX)
+    step++;
+
+  uint32_t samples = 0;
+
+  /* A row of blocks at a time: its histograms fit the stack and the cache */
+  for (int by = 0; by < gy; by++) {
+    uint16_t hist[THRESHOLD_MAX_GRID][THRESHOLD_BINS];
+    int y1 = (by + 1) * bh < h ? (by + 1) * bh : h;
+
+    memset(hist, 0, sizeof(hist));
+    for (int y = by * bh; y < y1; y += step) {
+      const quirc_pixel_t *row = pixels + y * w;
+      bool in_cy = center_hist && (y >= margin_y && y < cy1);
+      for (int bx = 0; bx < gx; bx++) {
+        uint16_t *block = hist[bx];
+        int x0 = bx * bw;
+        int x1 = x0 + bw < w ? x0 + bw : w;
+        if (!in_cy || x1 <= margin_x || x0 >= cx1) {
+          int x = x0;
+          int s4 = step * 4;
+          for (; x + s4 <= x1; x += s4) {
+            block[row[x] >> THRESHOLD_BIN_SHIFT]++;
+            block[row[x + step] >> THRESHOLD_BIN_SHIFT]++;
+            block[row[x + step * 2] >> THRESHOLD_BIN_SHIFT]++;
+            block[row[x + step * 3] >> THRESHOLD_BIN_SHIFT]++;
+          }
+          for (; x < x1; x += step)
+            block[row[x] >> THRESHOLD_BIN_SHIFT]++;
+        } else if (x0 >= margin_x && x1 <= cx1) {
+          int x = x0;
+          for (; x < x1; x += step) {
+            quirc_pixel_t p = row[x];
+            block[p >> THRESHOLD_BIN_SHIFT]++;
+            center_hist[p]++;
+          }
+          samples += (uint32_t)((x1 - x0 + step - 1) / step);
+        } else {
+          for (int x = x0; x < x1; x += step) {
+            quirc_pixel_t p = row[x];
+            block[p >> THRESHOLD_BIN_SHIFT]++;
+            if (x >= margin_x && x < cx1) {
+              center_hist[p]++;
+              samples++;
+            }
+          }
+        }
+      }
+    }
+
+    for (int bx = 0; bx < gx; bx++) {
+      uint32_t total = 0;
+      for (int i = 0; i < THRESHOLD_BINS; i++)
+        total += hist[bx][i];
+      local_bin[by * gx + bx] =
+          (uint8_t)histogram_tail16(hist[bx], THRESHOLD_BINS, total, true);
+      dark_bin[by * gx + bx] =
+          (uint8_t)histogram_tail16(hist[bx], THRESHOLD_BINS, total, false);
+    }
+  }
+
+  if (center_samples)
+    *center_samples = samples;
+}
+
+/* Scale per-block thresholds from measured local/dark bins, fill empty blocks
+ * from neighbours, then binarize every row.  When `cands` is non-NULL, even
+ * rows are scanned for finder candidates right after binarization while the
+ * row is still hot in L1D cache. */
 HOT_FUNC
-static void binarize_rows_from_mesh(struct k_quirc *q, int gx, int gy, int bw,
-                                    int bh, const int16_t *t_local, int t,
-                                    int offset, struct finder_cand *cands,
-                                    int max_cands, int *cand_count,
-                                    int *overflow_y) {
+static void binarize_from_block_levels(struct k_quirc *q, int gx, int gy,
+                                       int bw, int bh, const uint8_t *local_bin,
+                                       const uint8_t *dark_bin, int t,
+                                       int white, int offset,
+                                       struct finder_cand *cands, int max_cands,
+                                       int *cand_count, int *overflow_y) {
   int w = q->w;
   int h = q->h;
   quirc_pixel_t *pixels = q->pixels;
+  int16_t t_local[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
   int16_t t_block[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
+
+  for (int idx = 0; idx < gx * gy; idx++) {
+    int local = local_bin[idx];
+    int dark = dark_bin[idx];
+    int level = t;
+    /* Without both classes a block is background or quiet zone, whose level
+     * says nothing of the light on the code.  Within two bins of the centre's
+     * it is the same light, measured twice.  Only dimmer is followed: the
+     * centre's threshold already clears anything brighter. */
+    if (2 * dark > local)
+      level = -1;
+    else if (white - local > THRESHOLD_SAME_LIGHT)
+      level = t * (2 * local + 1) / (2 * white + 1);
+    t_local[idx] = (int16_t)level;
+  }
 
   /* Empty blocks take after the blocks around them, or failing any, the centre
    */
@@ -823,64 +927,21 @@ static void binarize_rows_from_mesh(struct k_quirc *q, int gx, int gy, int bw,
 
 /* Binarize against `t`, the threshold where the white level is bin `white`,
  * scaled by the white level found around each pixel; `offset` is added after.
- * Kept callable on its own for unit tests (test_threshold_grid.c). */
+ * Thin entry point over the shipped white-level mesh for test_threshold_grid.c.
+ */
 HOT_FUNC __attribute__((unused)) static void
 binarize_by_white_level(struct k_quirc *q, int t, int white, int offset) {
-  int w = q->w;
-  int h = q->h;
-  quirc_pixel_t *pixels = q->pixels;
-  int gx = threshold_grid(w);
-  int gy = threshold_grid(h);
-  int bw = (w + gx - 1) / gx;
-  int bh = (h + gy - 1) / gy;
-  int16_t t_local[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
+  int gx = threshold_grid(q->w);
+  int gy = threshold_grid(q->h);
+  int bw = (q->w + gx - 1) / gx;
+  int bh = (q->h + gy - 1) / gy;
+  uint8_t local_bin[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
+  uint8_t dark_bin[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
 
-  /* A block's bins are 16 bits wide.  Derived from the image a block is 160
-   * pixels a side at most and takes under 3,000 samples, but a fixed grid of
-   * one block makes it the whole frame, and past 768 pixels a side every third
-   * pixel of an evenly lit page wraps a bin.  Such blocks are sampled more
-   * sparsely: the tails wanted are of a 64th of the samples, however many. */
-  int step = THRESHOLD_SAMPLE_STEP;
-  while (((bw + step - 1) / step) * ((bh + step - 1) / step) > UINT16_MAX)
-    step++;
-
-  /* A row of blocks at a time: its histograms fit the stack and the cache */
-  for (int by = 0; by < gy; by++) {
-    uint16_t hist[THRESHOLD_MAX_GRID][THRESHOLD_BINS];
-    int y1 = (by + 1) * bh < h ? (by + 1) * bh : h;
-
-    memset(hist, 0, sizeof(hist));
-    for (int y = by * bh; y < y1; y += step) {
-      const quirc_pixel_t *row = pixels + y * w;
-      for (int bx = 0; bx < gx; bx++) {
-        uint16_t *block = hist[bx];
-        int x1 = (bx + 1) * bw < w ? (bx + 1) * bw : w;
-        for (int x = bx * bw; x < x1; x += step)
-          block[row[x] >> THRESHOLD_BIN_SHIFT]++;
-      }
-    }
-
-    for (int bx = 0; bx < gx; bx++) {
-      uint32_t total = 0;
-      for (int i = 0; i < THRESHOLD_BINS; i++)
-        total += hist[bx][i];
-      int local = histogram_tail16(hist[bx], THRESHOLD_BINS, total, true);
-      int dark = histogram_tail16(hist[bx], THRESHOLD_BINS, total, false);
-      int level = t;
-      /* Without both classes a block is background or quiet zone, whose level
-       * says nothing of the light on the code.  Within two bins of the
-       * centre's it is the same light, measured twice.  Only dimmer is
-       * followed: the centre's threshold already clears anything brighter. */
-      if (2 * dark > local)
-        level = -1;
-      else if (white - local > THRESHOLD_SAME_LIGHT)
-        level = t * (2 * local + 1) / (2 * white + 1);
-      t_local[by * gx + bx] = (int16_t)level;
-    }
-  }
-
-  binarize_rows_from_mesh(q, gx, gy, bw, bh, t_local, t, offset, NULL, 0, NULL,
-                          NULL);
+  measure_white_level_blocks(q, gx, gy, bw, bh, local_bin, dark_bin, NULL,
+                             NULL);
+  binarize_from_block_levels(q, gx, gy, bw, bh, local_bin, dark_bin, t, white,
+                             offset, NULL, 0, NULL, NULL);
 }
 
 /* Single-pass combined Otsu center histogram + white-level block histograms,
@@ -891,85 +952,25 @@ static void threshold_and_scan_even(struct k_quirc *q,
                                     int *cand_count, int *overflow_y) {
   int w = q->w;
   int h = q->h;
-  quirc_pixel_t *pixels = q->pixels;
   int gx = threshold_grid(w);
   int gy = threshold_grid(h);
   int bw = (w + gx - 1) / gx;
   int bh = (h + gy - 1) / gy;
-  int margin_x = (int)(w * K_QUIRC_THRESHOLD_MARGIN);
-  int margin_y = (int)(h * K_QUIRC_THRESHOLD_MARGIN);
-  int cx1 = w - margin_x;
-  int cy1 = h - margin_y;
-  int step = THRESHOLD_SAMPLE_STEP;
-  while (((bw + step - 1) / step) * ((bh + step - 1) / step) > UINT16_MAX)
-    step++;
-
   uint32_t center_hist[256];
-  memset(center_hist, 0, sizeof(center_hist));
   uint32_t center_samples = 0;
-
   uint8_t local_bin[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
   uint8_t dark_bin[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
 
-  for (int by = 0; by < gy; by++) {
-    uint16_t hist[THRESHOLD_MAX_GRID][THRESHOLD_BINS];
-    int y1 = (by + 1) * bh < h ? (by + 1) * bh : h;
-
-    memset(hist, 0, sizeof(hist));
-    for (int y = by * bh; y < y1; y += step) {
-      const quirc_pixel_t *row = pixels + y * w;
-      bool in_cy = (y >= margin_y && y < cy1);
-      for (int bx = 0; bx < gx; bx++) {
-        uint16_t *block = hist[bx];
-        int x0 = bx * bw;
-        int x1 = x0 + bw < w ? x0 + bw : w;
-        if (!in_cy || x1 <= margin_x || x0 >= cx1) {
-          int x = x0;
-          int s4 = step * 4;
-          for (; x + s4 <= x1; x += s4) {
-            block[row[x] >> THRESHOLD_BIN_SHIFT]++;
-            block[row[x + step] >> THRESHOLD_BIN_SHIFT]++;
-            block[row[x + step * 2] >> THRESHOLD_BIN_SHIFT]++;
-            block[row[x + step * 3] >> THRESHOLD_BIN_SHIFT]++;
-          }
-          for (; x < x1; x += step)
-            block[row[x] >> THRESHOLD_BIN_SHIFT]++;
-        } else if (x0 >= margin_x && x1 <= cx1) {
-          int x = x0;
-          for (; x < x1; x += step) {
-            quirc_pixel_t p = row[x];
-            block[p >> THRESHOLD_BIN_SHIFT]++;
-            center_hist[p]++;
-          }
-          center_samples += (uint32_t)((x1 - x0 + step - 1) / step);
-        } else {
-          for (int x = x0; x < x1; x += step) {
-            quirc_pixel_t p = row[x];
-            block[p >> THRESHOLD_BIN_SHIFT]++;
-            if (x >= margin_x && x < cx1) {
-              center_hist[p]++;
-              center_samples++;
-            }
-          }
-        }
-      }
-    }
-
-    for (int bx = 0; bx < gx; bx++) {
-      uint32_t total = 0;
-      for (int i = 0; i < THRESHOLD_BINS; i++)
-        total += hist[bx][i];
-      local_bin[by * gx + bx] =
-          (uint8_t)histogram_tail16(hist[bx], THRESHOLD_BINS, total, true);
-      dark_bin[by * gx + bx] =
-          (uint8_t)histogram_tail16(hist[bx], THRESHOLD_BINS, total, false);
-    }
-  }
+  memset(center_hist, 0, sizeof(center_hist));
+  measure_white_level_blocks(q, gx, gy, bw, bh, local_bin, dark_bin,
+                             center_hist, &center_samples);
 
   /* Fallback on tiny frames where `step` skipped the central margin */
   if (UNLIKELY(center_samples == 0)) {
-    center_samples =
-        histogram_rect(pixels, w, margin_x, margin_y, cx1, cy1, center_hist);
+    int margin_x = (int)(w * K_QUIRC_THRESHOLD_MARGIN);
+    int margin_y = (int)(h * K_QUIRC_THRESHOLD_MARGIN);
+    center_samples = histogram_rect(q->pixels, w, margin_x, margin_y,
+                                    w - margin_x, h - margin_y, center_hist);
   }
 
   int t = otsu_threshold(center_hist, center_samples);
@@ -980,20 +981,8 @@ static void threshold_and_scan_even(struct k_quirc *q,
   offset = q->threshold_offset;
 #endif
 
-  int16_t t_local[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
-  for (int idx = 0; idx < gx * gy; idx++) {
-    int local = local_bin[idx];
-    int dark = dark_bin[idx];
-    int level = t;
-    if (2 * dark > local)
-      level = -1;
-    else if (white - local > THRESHOLD_SAME_LIGHT)
-      level = t * (2 * local + 1) / (2 * white + 1);
-    t_local[idx] = (int16_t)level;
-  }
-
-  binarize_rows_from_mesh(q, gx, gy, bw, bh, t_local, t, offset, cands,
-                          max_cands, cand_count, overflow_y);
+  binarize_from_block_levels(q, gx, gy, bw, bh, local_bin, dark_bin, t, white,
+                             offset, cands, max_cands, cand_count, overflow_y);
 }
 #endif /* K_QUIRC_BILINEAR_THRESHOLD */
 
