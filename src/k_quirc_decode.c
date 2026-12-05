@@ -10,26 +10,13 @@
 #define MAX_POLY 64
 
 /*
- * Galois field definitions
+ * Galois field GF(2^8) tables for Reed-Solomon (primitive polynomial 0x11d).
+ *
+ * gf256_exp is doubled (0..509) so log sums in 0..509 need no modulo or branch,
+ * and padded with 66 zeros (510..575) so gf256_log[0] = 510 evaluates
+ * gf256_exp[gf256_log[0] + i] == 0 branchlessly in block_syndromes().
  */
-struct galois_field {
-  int p;
-  const uint8_t *log;
-  const uint8_t *exp;
-};
-
-static const uint8_t gf16_exp[16] = {0x01, 0x02, 0x04, 0x08, 0x03, 0x06,
-                                     0x0c, 0x0b, 0x05, 0x0a, 0x07, 0x0e,
-                                     0x0f, 0x0d, 0x09, 0x01};
-
-static const uint8_t gf16_log[16] = {0x00, 0x0f, 0x01, 0x04, 0x02, 0x08,
-                                     0x05, 0x0a, 0x03, 0x0e, 0x09, 0x07,
-                                     0x06, 0x0d, 0x0b, 0x0c};
-
-static const struct galois_field gf16 = {
-    .p = 15, .log = gf16_log, .exp = gf16_exp};
-
-static const uint8_t gf256_exp[256] = {
+static const uint8_t gf256_exp[576] = {
     0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1d, 0x3a, 0x74, 0xe8,
     0xcd, 0x87, 0x13, 0x26, 0x4c, 0x98, 0x2d, 0x5a, 0xb4, 0x75, 0xea, 0xc9,
     0x8f, 0x03, 0x06, 0x0c, 0x18, 0x30, 0x60, 0xc0, 0x9d, 0x27, 0x4e, 0x9c,
@@ -51,10 +38,36 @@ static const uint8_t gf256_exp[256] = {
     0xc3, 0x9b, 0x2b, 0x56, 0xac, 0x45, 0x8a, 0x09, 0x12, 0x24, 0x48, 0x90,
     0x3d, 0x7a, 0xf4, 0xf5, 0xf7, 0xf3, 0xfb, 0xeb, 0xcb, 0x8b, 0x0b, 0x16,
     0x2c, 0x58, 0xb0, 0x7d, 0xfa, 0xe9, 0xcf, 0x83, 0x1b, 0x36, 0x6c, 0xd8,
-    0xad, 0x47, 0x8e, 0x01};
+    0xad, 0x47, 0x8e,
+    /* Second copy: indices 255..509 */
+    0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80, 0x1d, 0x3a, 0x74, 0xe8,
+    0xcd, 0x87, 0x13, 0x26, 0x4c, 0x98, 0x2d, 0x5a, 0xb4, 0x75, 0xea, 0xc9,
+    0x8f, 0x03, 0x06, 0x0c, 0x18, 0x30, 0x60, 0xc0, 0x9d, 0x27, 0x4e, 0x9c,
+    0x25, 0x4a, 0x94, 0x35, 0x6a, 0xd4, 0xb5, 0x77, 0xee, 0xc1, 0x9f, 0x23,
+    0x46, 0x8c, 0x05, 0x0a, 0x14, 0x28, 0x50, 0xa0, 0x5d, 0xba, 0x69, 0xd2,
+    0xb9, 0x6f, 0xde, 0xa1, 0x5f, 0xbe, 0x61, 0xc2, 0x99, 0x2f, 0x5e, 0xbc,
+    0x65, 0xca, 0x89, 0x0f, 0x1e, 0x3c, 0x78, 0xf0, 0xfd, 0xe7, 0xd3, 0xbb,
+    0x6b, 0xd6, 0xb1, 0x7f, 0xfe, 0xe1, 0xdf, 0xa3, 0x5b, 0xb6, 0x71, 0xe2,
+    0xd9, 0xaf, 0x43, 0x86, 0x11, 0x22, 0x44, 0x88, 0x0d, 0x1a, 0x34, 0x68,
+    0xd0, 0xbd, 0x67, 0xce, 0x81, 0x1f, 0x3e, 0x7c, 0xf8, 0xed, 0xc7, 0x93,
+    0x3b, 0x76, 0xec, 0xc5, 0x97, 0x33, 0x66, 0xcc, 0x85, 0x17, 0x2e, 0x5c,
+    0xb8, 0x6d, 0xda, 0xa9, 0x4f, 0x9e, 0x21, 0x42, 0x84, 0x15, 0x2a, 0x54,
+    0xa8, 0x4d, 0x9a, 0x29, 0x52, 0xa4, 0x55, 0xaa, 0x49, 0x92, 0x39, 0x72,
+    0xe4, 0xd5, 0xb7, 0x73, 0xe6, 0xd1, 0xbf, 0x63, 0xc6, 0x91, 0x3f, 0x7e,
+    0xfc, 0xe5, 0xd7, 0xb3, 0x7b, 0xf6, 0xf1, 0xff, 0xe3, 0xdb, 0xab, 0x4b,
+    0x96, 0x31, 0x62, 0xc4, 0x95, 0x37, 0x6e, 0xdc, 0xa5, 0x57, 0xae, 0x41,
+    0x82, 0x19, 0x32, 0x64, 0xc8, 0x8d, 0x07, 0x0e, 0x1c, 0x38, 0x70, 0xe0,
+    0xdd, 0xa7, 0x53, 0xa6, 0x51, 0xa2, 0x59, 0xb2, 0x79, 0xf2, 0xf9, 0xef,
+    0xc3, 0x9b, 0x2b, 0x56, 0xac, 0x45, 0x8a, 0x09, 0x12, 0x24, 0x48, 0x90,
+    0x3d, 0x7a, 0xf4, 0xf5, 0xf7, 0xf3, 0xfb, 0xeb, 0xcb, 0x8b, 0x0b, 0x16,
+    0x2c, 0x58, 0xb0, 0x7d, 0xfa, 0xe9, 0xcf, 0x83, 0x1b, 0x36, 0x6c, 0xd8,
+    0xad, 0x47, 0x8e,
+    /* Zero sentinel zone: indices 510..575 (automatically zero-initialized) */
+    0};
 
-static const uint8_t gf256_log[256] = {
-    0x00, 0xff, 0x01, 0x19, 0x02, 0x32, 0x1a, 0xc6, 0x03, 0xdf, 0x33, 0xee,
+/* gf256_log[1..255] in 0..254; gf256_log[0] = 510 (sentinel for zero). */
+static const uint16_t gf256_log[256] = {
+    510,  0x00, 0x01, 0x19, 0x02, 0x32, 0x1a, 0xc6, 0x03, 0xdf, 0x33, 0xee,
     0x1b, 0x68, 0xc7, 0x4b, 0x04, 0x64, 0xe0, 0x0e, 0x34, 0x8d, 0xef, 0x81,
     0x1c, 0xc1, 0x69, 0xf8, 0xc8, 0x08, 0x4c, 0x71, 0x05, 0x8a, 0x65, 0x2f,
     0xe1, 0x24, 0x0f, 0x21, 0x35, 0x93, 0x8e, 0xda, 0xf0, 0x12, 0x82, 0x45,
@@ -77,182 +90,249 @@ static const uint8_t gf256_log[256] = {
     0x4f, 0xae, 0xd5, 0xe9, 0xe6, 0xe7, 0xad, 0xe8, 0x74, 0xd6, 0xf4, 0xea,
     0xa8, 0x50, 0x58, 0xaf};
 
-static const struct galois_field gf256 = {
-    .p = 255, .log = gf256_log, .exp = gf256_exp};
-
 /*
- * Polynomial operations for Reed-Solomon
+ * Polynomial operations for Reed-Solomon over GF(2^8)
  */
-static void poly_add(uint8_t *dst, const uint8_t *src, uint8_t c, int shift,
-                     const struct galois_field *gf, int len) {
-  int log_c = gf->log[c];
-
+ALWAYS_INLINE void poly_add(uint8_t *dst, const uint8_t *src, uint8_t c,
+                            int shift, int len) {
   if (!c)
     return;
 
-  for (int i = 0; i < len; i++) {
-    int p = i + shift;
+  int log_c = gf256_log[c];
+  int start = shift < 0 ? -shift : 0;
+  int end = len;
+  if (end + shift > MAX_POLY)
+    end = MAX_POLY - shift;
+
+  for (int i = start; i < end; i++) {
     uint8_t v = src[i];
-
-    if (p < 0 || p >= MAX_POLY)
-      continue;
-    if (!v)
-      continue;
-
-    dst[p] ^= gf->exp[(gf->log[v] + log_c) % gf->p];
+    if (v)
+      dst[i + shift] ^= gf256_exp[gf256_log[v] + log_c];
   }
 }
 
-/* Horner's rule: one table multiply per coefficient, and no modulo since two
- * logarithms sum to less than 2p. */
-static uint8_t poly_eval(const uint8_t *s, uint8_t x,
-                         const struct galois_field *gf, int len) {
-  uint8_t sum = 0;
-  int log_x = gf->log[x];
-
+/* Horner's rule over GF(2^8), using doubled gf256_exp (no modulo or branch). */
+ALWAYS_INLINE uint8_t poly_eval(const uint8_t *s, uint8_t x, int len) {
   if (!x)
     return s[0];
 
+  int log_x = gf256_log[x];
+  uint8_t sum = 0;
+
   for (int i = len - 1; i >= 0; i--) {
-    if (sum) {
-      int e = gf->log[sum] + log_x;
-      sum = gf->exp[e >= gf->p ? e - gf->p : e];
-    }
+    if (sum)
+      sum = gf256_exp[gf256_log[sum] + log_x];
     sum ^= s[i];
   }
 
   return sum;
 }
 
-static void berlekamp_massey(const uint8_t *s, int N,
-                             const struct galois_field *gf, uint8_t *sigma) {
+static int berlekamp_massey(const uint8_t *s, int N, uint8_t *sigma) {
   uint8_t C[MAX_POLY];
   uint8_t B[MAX_POLY];
   int L = 0;
   int m = 1;
   uint8_t b = 1;
 
-  memset(B, 0, sizeof(B));
-  memset(C, 0, sizeof(C));
+  memset(B, 0, (size_t)N);
+  memset(C, 0, (size_t)N);
   B[0] = 1;
   C[0] = 1;
 
   for (int n = 0; n < N; n++) {
     uint8_t d = s[n];
-    uint8_t mult;
 
     for (int i = 1; i <= L; i++) {
-      if (!(C[i] && s[n - i]))
-        continue;
-
-      d ^= gf->exp[(gf->log[C[i]] + gf->log[s[n - i]]) % gf->p];
+      uint8_t ci = C[i];
+      uint8_t sn = s[n - i];
+      if (ci && sn)
+        d ^= gf256_exp[gf256_log[ci] + gf256_log[sn]];
     }
-
-    mult = gf->exp[(gf->p - gf->log[b] + gf->log[d]) % gf->p];
 
     if (!d) {
       m++;
-    } else if (L * 2 <= n) {
+      continue;
+    }
+
+    uint8_t mult = gf256_exp[255 - gf256_log[b] + gf256_log[d]];
+
+    if (L * 2 <= n) {
       uint8_t T[MAX_POLY];
 
-      memcpy(T, C, sizeof(T));
-      poly_add(C, B, mult, m, gf, N);
-      memcpy(B, T, sizeof(B));
+      memcpy(T, C, (size_t)N);
+      poly_add(C, B, mult, m, N);
+      memcpy(B, T, (size_t)N);
       L = n + 1 - L;
       b = d;
       m = 1;
     } else {
-      poly_add(C, B, mult, m, gf, N);
+      poly_add(C, B, mult, m, N);
       m++;
     }
   }
 
-  memcpy(sigma, C, MAX_POLY);
+  memcpy(sigma, C, (size_t)N);
+  return L;
 }
 
+HOT_FUNC
 static int block_syndromes(const uint8_t *data, int bs, int npar, uint8_t *s) {
-  int nonzero = 0;
+  uint8_t nonzero = 0;
+  int i = 0;
 
-  memset(s, 0, MAX_POLY);
-
-  /* s[i] is the codeword evaluated at alpha^i, by Horner's rule */
-  for (int i = 0; i < npar; i++) {
-    uint8_t sum = 0;
-
+  /* i == 0 evaluates at alpha^0 = 1: pure XOR of the codeword bytes. */
+  if (npar >= 4) {
+    uint8_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
     for (int j = 0; j < bs; j++) {
-      if (sum) {
-        int e = gf256_log[sum] + i;
-        sum = gf256_exp[e >= 255 ? e - 255 : e];
-      }
-      sum ^= data[j];
+      uint8_t d = data[j];
+      s0 ^= d;
+      s1 = gf256_exp[gf256_log[s1] + 1] ^ d;
+      s2 = gf256_exp[gf256_log[s2] + 2] ^ d;
+      s3 = gf256_exp[gf256_log[s3] + 3] ^ d;
     }
-
-    s[i] = sum;
-    if (sum)
-      nonzero = 1;
+    s[0] = s0;
+    s[1] = s1;
+    s[2] = s2;
+    s[3] = s3;
+    nonzero |= s0 | s1 | s2 | s3;
+    i = 4;
   }
 
-  return nonzero;
+  /* Four syndromes per pass over data[] cuts loads 4x and hides latency. */
+  for (; i + 4 <= npar; i += 4) {
+    uint8_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    const uint8_t *e0 = gf256_exp + i;
+    const uint8_t *e1 = gf256_exp + i + 1;
+    const uint8_t *e2 = gf256_exp + i + 2;
+    const uint8_t *e3 = gf256_exp + i + 3;
+
+    for (int j = 0; j < bs; j++) {
+      uint8_t d = data[j];
+      s0 = e0[gf256_log[s0]] ^ d;
+      s1 = e1[gf256_log[s1]] ^ d;
+      s2 = e2[gf256_log[s2]] ^ d;
+      s3 = e3[gf256_log[s3]] ^ d;
+    }
+    s[i] = s0;
+    s[i + 1] = s1;
+    s[i + 2] = s2;
+    s[i + 3] = s3;
+    nonzero |= s0 | s1 | s2 | s3;
+  }
+
+  for (; i < npar; i++) {
+    uint8_t sum = 0;
+    const uint8_t *ei = gf256_exp + i;
+    for (int j = 0; j < bs; j++)
+      sum = ei[gf256_log[sum]] ^ data[j];
+    s[i] = sum;
+    nonzero |= sum;
+  }
+
+  return nonzero != 0;
 }
 
 static void eloc_poly(uint8_t *omega, const uint8_t *s, const uint8_t *sigma,
-                      int npar) {
-  memset(omega, 0, MAX_POLY);
+                      int terms, int npar) {
+  memset(omega, 0, (size_t)npar);
 
-  for (int i = 0; i < npar; i++) {
+  for (int i = 0; i < terms; i++) {
     const uint8_t a = sigma[i];
-    const uint8_t log_a = gf256_log[a];
-
     if (!a)
       continue;
+    const int log_a = gf256_log[a];
+    const int limit = npar - i;
 
-    for (int j = 0; j + 1 < MAX_POLY; j++) {
+    for (int j = 0; j < limit; j++) {
       const uint8_t b = s[j + 1];
-
-      if (i + j >= npar)
-        break;
-
-      if (!b)
-        continue;
-
-      omega[i + j] ^= gf256_exp[(log_a + gf256_log[b]) % 255];
+      if (b)
+        omega[i + j] ^= gf256_exp[log_a + gf256_log[b]];
     }
   }
 }
 
+HOT_FUNC
 static k_quirc_error_t correct_block(uint8_t *data,
                                      const struct quirc_rs_params *ecc) {
   int npar = ecc->bs - ecc->dw;
   uint8_t s[MAX_POLY];
   uint8_t sigma[MAX_POLY];
-  uint8_t sigma_deriv[MAX_POLY];
   uint8_t omega[MAX_POLY];
 
   if (!block_syndromes(data, ecc->bs, npar, s))
     return K_QUIRC_SUCCESS;
 
-  berlekamp_massey(s, npar, &gf256, sigma);
+  berlekamp_massey(s, npar, sigma);
 
-  memset(sigma_deriv, 0, MAX_POLY);
-  for (int i = 0; i + 1 < npar; i += 2)
-    sigma_deriv[i] = sigma[i + 1];
-
-  eloc_poly(omega, s, sigma, npar - 1);
-
-  /* The locator's degree is the number of errors, usually far below npar */
+  /* The locator's degree is the number of errors.  A code with npar parity
+   * bytes corrects at most npar / 2 errors, so anything larger (or 0) cannot
+   * be corrected and skips omega, Chien search and verification. */
   int terms = npar;
   while (terms > 1 && !sigma[terms - 1])
     terms--;
+  int deg = terms - 1;
+  if (deg == 0 || deg > npar / 2)
+    return K_QUIRC_ERROR_DATA_ECC;
+
+  /* Compact non-zero terms of sigma (k >= 1) for incremental Chien search:
+   * each step i -> i+1 multiplies term k by alpha^-k, i.e. adds (255 - k) to
+   * its log and does a single exp lookup (no log lookup inside the loop). */
+  uint16_t ch_exp[MAX_POLY];
+  uint8_t ch_step[MAX_POLY];
+  int ch_n = 0;
+  for (int k = 1; k < terms; k++) {
+    if (sigma[k]) {
+      ch_exp[ch_n] = gf256_log[sigma[k]];
+      ch_step[ch_n] = (uint8_t)(255 - k);
+      ch_n++;
+    }
+  }
+
+  /* Find all error positions first; if fewer than `deg` roots lie in the
+   * codeword, the block is uncorrectable and we skip omega + Forney. */
+  uint8_t err_pos[MAX_POLY];
+  int found = 0;
+  const uint8_t sigma0 = sigma[0];
 
   for (int i = 0; i < ecc->bs; i++) {
+    uint8_t sum = sigma0;
+    for (int t = 0; t < ch_n; t++) {
+      uint16_t e = ch_exp[t];
+      sum ^= gf256_exp[e];
+      e += ch_step[t];
+      if (e >= 255)
+        e -= 255;
+      ch_exp[t] = e;
+    }
+    if (!sum) {
+      err_pos[found++] = (uint8_t)i;
+      if (found == deg)
+        break;
+    }
+  }
+
+  if (found != deg)
+    return K_QUIRC_ERROR_DATA_ECC;
+
+  uint8_t sigma_deriv[MAX_POLY];
+  int sd_terms = (terms > 1) ? terms - 1 : 1;
+  memset(sigma_deriv, 0, (size_t)sd_terms);
+  for (int i = 0; i + 1 < terms; i += 2)
+    sigma_deriv[i] = sigma[i + 1];
+
+  int om_len = npar - 1;
+  eloc_poly(omega, s, sigma, terms, om_len);
+  while (om_len > 1 && !omega[om_len - 1])
+    om_len--;
+
+  for (int k = 0; k < found; k++) {
+    int i = err_pos[k];
     uint8_t xinv = gf256_exp[255 - i];
-
-    if (!poly_eval(sigma, xinv, &gf256, terms)) {
-      uint8_t sd_x = poly_eval(sigma_deriv, xinv, &gf256, npar);
-      uint8_t omega_x = poly_eval(omega, xinv, &gf256, npar);
-      uint8_t error =
-          gf256_exp[(255 - gf256_log[sd_x] + gf256_log[omega_x]) % 255];
-
+    uint8_t sd_x = poly_eval(sigma_deriv, xinv, sd_terms);
+    uint8_t omega_x = poly_eval(omega, xinv, om_len);
+    if (sd_x && omega_x) {
+      uint8_t error = gf256_exp[255 - gf256_log[sd_x] + gf256_log[omega_x]];
       data[ecc->bs - i - 1] ^= error;
     }
   }
@@ -264,47 +344,42 @@ static k_quirc_error_t correct_block(uint8_t *data,
 }
 
 /*
- * Format correction
+ * Format correction: BCH(15, 5) has minimum Hamming distance 7, so nearest-
+ * neighbor decoding within distance <= 3 over all 32 valid codewords is exact.
  */
-#define FORMAT_MAX_ERROR 3
-#define FORMAT_SYNDROMES (FORMAT_MAX_ERROR * 2)
-#define FORMAT_BITS 15
-
-static int format_syndromes(uint16_t u, uint8_t *s) {
-  int nonzero = 0;
-
-  memset(s, 0, MAX_POLY);
-
-  for (int i = 0; i < FORMAT_SYNDROMES; i++) {
-    for (int j = 0; j < FORMAT_BITS; j++)
-      if (u & (1 << j))
-        s[i] ^= gf16_exp[((i + 1) * j) % 15];
-
-    if (s[i])
-      nonzero = 1;
-  }
-
-  return nonzero;
-}
+static const uint16_t format_codewords[32] = {
+    0x0000, 0x0537, 0x0a6e, 0x0f59, 0x11eb, 0x14dc, 0x1b85, 0x1eb2,
+    0x23d6, 0x26e1, 0x29b8, 0x2c8f, 0x323d, 0x370a, 0x3853, 0x3d64,
+    0x429b, 0x47ac, 0x48f5, 0x4dc2, 0x5370, 0x5647, 0x591e, 0x5c29,
+    0x614d, 0x647a, 0x6b23, 0x6e14, 0x70a6, 0x7591, 0x7ac8, 0x7fff,
+};
 
 static k_quirc_error_t correct_format(uint16_t *f_ret) {
-  uint16_t u = *f_ret;
-  uint8_t s[MAX_POLY];
-  uint8_t sigma[MAX_POLY];
+  uint16_t u = *f_ret & 0x7fffu;
+  int best_idx = -1;
+  int best_dist = 4;
 
-  if (!format_syndromes(u, s))
-    return K_QUIRC_SUCCESS;
+  for (int i = 0; i < 32; i++) {
+    uint16_t diff = u ^ format_codewords[i];
+    if (!diff) {
+      *f_ret = format_codewords[i];
+      return K_QUIRC_SUCCESS;
+    }
+    int dist = 0;
+    while (diff && dist < best_dist) {
+      diff &= diff - 1;
+      dist++;
+    }
+    if (!diff && dist < best_dist) {
+      best_dist = dist;
+      best_idx = i;
+    }
+  }
 
-  berlekamp_massey(s, FORMAT_SYNDROMES, &gf16, sigma);
-
-  for (int i = 0; i < 15; i++)
-    if (!poly_eval(sigma, gf16_exp[15 - i], &gf16, FORMAT_SYNDROMES))
-      u ^= (1 << i);
-
-  if (format_syndromes(u, s))
+  if (best_idx < 0)
     return K_QUIRC_ERROR_FORMAT_ECC;
 
-  *f_ret = u;
+  *f_ret = format_codewords[best_idx];
   return K_QUIRC_SUCCESS;
 }
 
@@ -377,21 +452,6 @@ static void build_mask_table(int mask, uint8_t tab[12][12]) {
       tab[i][j] = (uint8_t)mask_bit(mask, i, j);
 }
 
-static void read_bit(const struct quirc_code *code, const uint8_t mtab[12][12],
-                     struct datastream *ds, int i, int j) {
-  int bitpos = ds->data_bits & 7;
-  int bytepos = ds->data_bits >> 3;
-  int v = grid_bit(code, j, i);
-
-  if (mtab[i % 12][j % 12])
-    v ^= 1;
-
-  if (v)
-    ds->raw[bytepos] |= (0x80 >> bitpos);
-
-  ds->data_bits++;
-}
-
 static void reserve_rect(uint8_t *bitmap, int size, int x0, int y0, int rw,
                          int rh) {
   for (int y = y0; y < y0 + rh; y++) {
@@ -436,41 +496,85 @@ static void build_reserved_bitmap(int version, int size, uint8_t *bitmap) {
   }
 }
 
+HOT_FUNC
 static k_quirc_error_t read_data(const struct quirc_code *code,
                                  struct quirc_data *data,
                                  struct datastream *ds) {
-  int y = code->size - 1;
-  int x = code->size - 1;
-  int dir = -1;
+  const int size = code->size;
+  const uint8_t *bitmap = code->cell_bitmap;
   uint8_t reserved[K_QUIRC_MAX_BITMAP];
   uint8_t mtab[12][12];
 
   /* Verify bitmap fits: (size*size+7)/8 must fit in K_QUIRC_MAX_BITMAP */
-  if (code->size <= 0 ||
-      (size_t)((code->size * code->size + 7) >> 3) > K_QUIRC_MAX_BITMAP)
+  if (size <= 0 || (size_t)((size * size + 7) >> 3) > K_QUIRC_MAX_BITMAP)
     return K_QUIRC_ERROR_INVALID_GRID_SIZE;
 
-  build_reserved_bitmap(data->version, code->size, reserved);
+  build_reserved_bitmap(data->version, size, reserved);
   build_mask_table(data->mask, mtab);
+
+  int y = size - 1;
+  int ymod = y % 12;
+  int x = size - 1;
+  int dir = -1;
+  uint8_t *raw = ds->raw;
+  int raw_len = 0;
+  uint32_t acc = 0;
+  int acc_bits = 0;
+  int total_bits = 0;
 
   while (x > 0) {
     if (x == 6)
       x--;
 
-    int bit0 = y * code->size + x;
-    if (!((reserved[bit0 >> 3] >> (bit0 & 7)) & 1))
-      read_bit(code, mtab, ds, y, x);
-    int bit1 = y * code->size + x - 1;
-    if (!((reserved[bit1 >> 3] >> (bit1 & 7)) & 1))
-      read_bit(code, mtab, ds, y, x - 1);
+    const int xm0 = x % 12;
+    const int xm1 = (xm0 == 0) ? 11 : xm0 - 1;
+    const int bit_step = dir * size;
+    int bit0 = y * size + x;
 
-    y += dir;
-    if (y < 0 || y >= code->size) {
-      dir = -dir;
-      x -= 2;
-      y += dir;
+    for (int row = 0; row < size; row++) {
+      const uint8_t *mrow = mtab[ymod];
+
+      if (!((reserved[bit0 >> 3] >> (bit0 & 7)) & 1)) {
+        uint32_t v = ((bitmap[bit0 >> 3] >> (bit0 & 7)) & 1u) ^ mrow[xm0];
+        acc = (acc << 1) | v;
+        if (++acc_bits == 8) {
+          raw[raw_len++] = (uint8_t)acc;
+          acc = 0;
+          acc_bits = 0;
+        }
+        total_bits++;
+      }
+
+      int bit1 = bit0 - 1;
+      if (!((reserved[bit1 >> 3] >> (bit1 & 7)) & 1)) {
+        uint32_t v = ((bitmap[bit1 >> 3] >> (bit1 & 7)) & 1u) ^ mrow[xm1];
+        acc = (acc << 1) | v;
+        if (++acc_bits == 8) {
+          raw[raw_len++] = (uint8_t)acc;
+          acc = 0;
+          acc_bits = 0;
+        }
+        total_bits++;
+      }
+
+      if (row + 1 < size) {
+        bit0 += bit_step;
+        y += dir;
+        ymod += dir;
+        if (ymod == 12)
+          ymod = 0;
+        else if (ymod < 0)
+          ymod = 11;
+      }
     }
+
+    dir = -dir;
+    x -= 2;
   }
+
+  if (acc_bits)
+    raw[raw_len] = (uint8_t)(acc << (8 - acc_bits));
+  ds->data_bits = total_bits;
 
   return K_QUIRC_SUCCESS;
 }
@@ -802,14 +906,20 @@ k_quirc_error_t quirc_decode_internal(const struct quirc_code *code,
   if (code->size <= 0 || (code->size - 17) % 4)
     return K_QUIRC_ERROR_INVALID_GRID_SIZE;
 
-  memset(ds, 0, sizeof(*ds));
-  memset(data, 0, sizeof(*data));
-
   data->version = (code->size - 17) / 4;
 
   if (data->version < 1 || data->version > QUIRC_MAX_VERSION) {
     return K_QUIRC_ERROR_INVALID_VERSION;
   }
+
+  ds->data_bits = 0;
+  ds->ptr = 0;
+  data->ecc_level = 0;
+  data->mask = 0;
+  data->data_type = 0;
+  data->payload_len = 0;
+  data->eci = 0;
+  data->payload[0] = 0;
 
   err = read_format(code, data, 0);
   if (err) {
@@ -842,6 +952,7 @@ void quirc_extract_internal(const struct k_quirc *q, int index,
  * that has no capstone anchoring it (v1 codes have no alignment pattern -
  * that corner is pure extrapolation).  Called with (0,0) for the normal
  * extraction. */
+HOT_FUNC
 void quirc_extract_nudged(const struct k_quirc *q, int index,
                           struct quirc_code *code, float du, float dv) {
   const struct quirc_grid *qr = &q->grids[index];
@@ -850,76 +961,142 @@ void quirc_extract_nudged(const struct k_quirc *q, int index,
   if (index < 0 || index >= q->num_grids)
     return;
 
-  memset(code, 0, sizeof(*code));
-
   /* Bounds check to prevent buffer overflow in cell_bitmap */
   if (qr->grid_size < 21 || qr->grid_size > max_grid_size) {
     K_QUIRC_LOGW(TAG, "Grid size %d outside supported range 21..%d",
                  qr->grid_size, max_grid_size);
-    code->size = 0;
+    memset(code, 0, sizeof(*code));
     return;
   }
 
-  perspective_map(qr->c, 0.0f, 0.0f, &code->corners[0]);
-  perspective_map(qr->c, qr->grid_size, 0.0f, &code->corners[1]);
-  perspective_map(qr->c, qr->grid_size, qr->grid_size, &code->corners[2]);
-  perspective_map(qr->c, 0.0f, qr->grid_size, &code->corners[3]);
+  const int gs = qr->grid_size;
+  const float fgs = (float)gs;
+  const float *c = qr->c;
 
-  code->size = qr->grid_size;
+  perspective_map(c, 0.0f, 0.0f, &code->corners[0]);
+  perspective_map(c, fgs, 0.0f, &code->corners[1]);
+  perspective_map(c, fgs, fgs, &code->corners[2]);
+  perspective_map(c, 0.0f, fgs, &code->corners[3]);
+
+  code->size = gs;
 
   const int w = q->w;
   const int h = q->h;
-  const float *c = qr->c;
+  const float fw = (float)w;
+  const float fh = (float)h;
+  const quirc_pixel_t *pixels = q->pixels;
+  uint8_t *bitmap = code->cell_bitmap;
   const bool nudged = (du != 0.0f) || (dv != 0.0f);
-  const float inv_gs2 = 1.0f / ((float)qr->grid_size * (float)qr->grid_size);
-  int i = 0;
-  for (int y = 0; y < qr->grid_size; y++) {
-    /* Along a row the map's numerators and denominator advance by additions.
-     * Half a denominator is folded into the numerators, which rounds the
-     * quotient; the reciprocal follows its neighbour's by a Newton step, the
-     * denominator moving by a fraction of a percent per cell. */
-    float vy = y + 0.5f;
-    float den = c[6] * 0.5f + c[7] * vy + 1.0f;
-    float mx = c[0] * 0.5f + c[1] * vy + c[2] + 0.5f * den;
-    float my = c[3] * 0.5f + c[4] * vy + c[5] + 0.5f * den;
-    float mx_step = c[0] + 0.5f * c[6];
-    float my_step = c[3] + 0.5f * c[6];
-    float inv = 1.0f / den;
+  const float inv_gs2 = 1.0f / (fgs * fgs);
 
-    for (int x = 0; x < qr->grid_size; x++) {
-      float fx, fy; /* the pixel, once truncated */
-      if (!nudged) {
-        inv *= 2.0f - den * inv;
-        fx = mx * inv;
-        fy = my * inv;
-        mx += mx_step;
-        my += my_step;
-        den += c[6];
-      } else {
-        /* Weight grows towards the extrapolated corner (grid_size,
-         * grid_size); retry-only path, so the extra math is fine. */
-        float ux = x + 0.5f;
-        float wgt = ux * vy * inv_gs2;
-        float un = ux + du * wgt;
-        float vn = vy + dv * wgt;
-        float d = 1.0f / (c[6] * un + c[7] * vn + 1.0f);
-        fx = (c[0] * un + c[1] * vn + c[2]) * d + 0.5f;
-        fy = (c[3] * un + c[4] * vn + c[5]) * d + 0.5f;
+  /* Fast path when un-nudged, all four corners lie strictly inside the frame
+   * with margin, and the linear denominator stays positive and slow-varying:
+   * convexity of a projective map guarantees every cell lands in bounds, so
+   * per-cell FP bounds checks can be omitted safely. */
+  bool all_in_bounds = false;
+  if (!nudged) {
+    float d00 = 1.0f;
+    float d10 = c[6] * fgs + 1.0f;
+    float d01 = c[7] * fgs + 1.0f;
+    float d11 = c[6] * fgs + c[7] * fgs + 1.0f;
+    float dmin = d00 < d10 ? d00 : d10;
+    if (d01 < dmin)
+      dmin = d01;
+    if (d11 < dmin)
+      dmin = d11;
+    if (dmin > 1e-4f && fabsf(c[6]) <= 0.02f * dmin) {
+      all_in_bounds = true;
+      for (int k = 0; k < 4; k++) {
+        if (code->corners[k].x < 2 || code->corners[k].x > w - 3 ||
+            code->corners[k].y < 2 || code->corners[k].y > h - 3) {
+          all_in_bounds = false;
+          break;
+        }
       }
-
-      /* Bounds are tested before the conversion, not after it.  Where the
-       * fit's denominator crosses zero inside the grid the reciprocal runs
-       * away, and converting an infinity, a NaN or anything else an int
-       * cannot hold is undefined; all of those fail here, as a cell off the
-       * image does.  Truncation takes (-1, 0) to pixel 0, hence the -1. */
-      if (fx > -1.0f && fx < (float)w && fy > -1.0f && fy < (float)h) {
-        int px = (int)fx;
-        int py = (int)fy;
-        if (q->pixels[py * w + px])
-          code->cell_bitmap[i >> 3] |= (1 << (i & 7));
-      }
-
-      i++;
     }
   }
+
+  int byte_idx = 0;
+  uint32_t byte_acc = 0;
+  int bit_pos = 0;
+
+  if (LIKELY(all_in_bounds)) {
+    const float c0 = c[0], c1 = c[1], c2 = c[2];
+    const float c3 = c[3], c4 = c[4], c5 = c[5];
+    const float c6 = c[6], c7 = c[7];
+    const float mx_step = c0 + 0.5f * c6;
+    const float my_step = c3 + 0.5f * c6;
+
+    for (int y = 0; y < gs; y++) {
+      float vy = (float)y + 0.5f;
+      float den = c6 * 0.5f + c7 * vy + 1.0f;
+      float mx = c0 * 0.5f + c1 * vy + c2 + 0.5f * den;
+      float my = c3 * 0.5f + c4 * vy + c5 + 0.5f * den;
+      float inv = 1.0f / den;
+
+      for (int x = 0; x < gs; x++) {
+        inv *= 2.0f - den * inv;
+        int px = (int)(mx * inv);
+        int py = (int)(my * inv);
+        mx += mx_step;
+        my += my_step;
+        den += c6;
+
+        byte_acc |= (uint32_t)(pixels[py * w + px] != 0) << bit_pos;
+        if (++bit_pos == 8) {
+          bitmap[byte_idx++] = (uint8_t)byte_acc;
+          byte_acc = 0;
+          bit_pos = 0;
+        }
+      }
+    }
+  } else {
+    /* Along a fixed row y, even the bilinear nudge un = (1 + du*s)*ux and
+     * vn = vy + (dv*s)*ux is linear in x, so forward differencing + Newton
+     * reciprocal works identically for both normal and nudged extraction. */
+    for (int y = 0; y < gs; y++) {
+      float vy = (float)y + 0.5f;
+      float s = vy * inv_gs2;
+      float du_x = 1.0f + du * s;
+      float dv_x = dv * s;
+      float un0 = 0.5f * du_x;
+      float vn0 = vy + 0.5f * dv_x;
+
+      float den = c[6] * un0 + c[7] * vn0 + 1.0f;
+      float den_step = c[6] * du_x + c[7] * dv_x;
+      float mx = c[0] * un0 + c[1] * vn0 + c[2] + 0.5f * den;
+      float my = c[3] * un0 + c[4] * vn0 + c[5] + 0.5f * den;
+      float mx_step = c[0] * du_x + c[1] * dv_x + 0.5f * den_step;
+      float my_step = c[3] * du_x + c[4] * dv_x + 0.5f * den_step;
+      float inv = 1.0f / den;
+
+      for (int x = 0; x < gs; x++) {
+        inv *= 2.0f - den * inv;
+        float fx = mx * inv;
+        float fy = my * inv;
+        mx += mx_step;
+        my += my_step;
+        den += den_step;
+
+        /* Bounds are tested before the conversion, not after it.  Where the
+         * fit's denominator crosses zero inside the grid the reciprocal runs
+         * away, and converting an infinity, a NaN or anything else an int
+         * cannot hold is undefined; all of those fail here, as a cell off the
+         * image does.  Truncation takes (-1, 0) to pixel 0, hence the -1. */
+        if (fx > -1.0f && fx < fw && fy > -1.0f && fy < fh) {
+          int px = (int)fx;
+          int py = (int)fy;
+          byte_acc |= (uint32_t)(pixels[py * w + px] != 0) << bit_pos;
+        }
+        if (++bit_pos == 8) {
+          bitmap[byte_idx++] = (uint8_t)byte_acc;
+          byte_acc = 0;
+          bit_pos = 0;
+        }
+      }
+    }
+  }
+
+  if (bit_pos)
+    bitmap[byte_idx] = (uint8_t)byte_acc;
 }
