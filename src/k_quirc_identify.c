@@ -125,7 +125,7 @@ ALWAYS_INLINE int row_find_pixel_back(const quirc_pixel_t *row, int x,
 }
 
 ALWAYS_INLINE void fill_span(quirc_pixel_t *p, int len, quirc_pixel_t v) {
-  if (sizeof(quirc_pixel_t) == 1) {
+  if (sizeof(quirc_pixel_t) == 1 && len > 8) {
     memset(p, v, (size_t)len);
   } else {
     for (int i = 0; i < len; i++)
@@ -282,11 +282,12 @@ perspective_setup_direct(float *c, const float img[4][2],
 
 /*
  * Span-based flood fill from reg->seed, recording the region's area and
- * bounding box.  Out of stack, the area is left at 0.
+ * bounding box.  Out of stack or past max_area, the area is left at 0.
  */
 HOT_FUNC
 static void flood_fill_seed(struct k_quirc *q, struct quirc_region *reg,
-                            quirc_pixel_t from_color, quirc_pixel_t to_color) {
+                            quirc_pixel_t from_color, quirc_pixel_t to_color,
+                            int max_area) {
   int x = reg->seed.x;
   int y = reg->seed.y;
 
@@ -319,6 +320,10 @@ static void flood_fill_seed(struct k_quirc *q, struct quirc_region *reg,
       fill_span(row + left, right - left + 1, to_color);
 
       reg->count += right - left + 1;
+      if (UNLIKELY(reg->count > max_area)) {
+        reg->count = 0;
+        return;
+      }
       if (left < reg->x0)
         reg->x0 = (int16_t)left;
       if (right > reg->x1)
@@ -407,27 +412,25 @@ static uint8_t otsu_threshold(uint32_t *histogram, uint32_t total) {
   int hi = 0;
 
   for (int i = 0; i < 256; i++) {
-    wB += histogram[i];
-    if (wB == 0)
+    uint32_t h = histogram[i];
+    if (h == 0) {
+      if (wB > 0 && wB < total && hi == i - 1 && varMax >= 0.0f)
+        hi = i;
       continue;
-
+    }
+    wB += h;
     uint32_t wF = total - wB;
     if (wF == 0)
       break;
 
-    sumB += (float)i * histogram[i];
-    float mB = sumB / wB;
-    float mF = (sum - sumB) / wF;
-    float mDiff = mB - mF;
-
-    float varBetween = (float)wB * (float)wF * mDiff * mDiff;
+    sumB += (float)i * (float)h;
+    float num = sumB * (float)total - sum * (float)wB;
+    float varBetween = (num * num) / ((float)wB * (float)wF);
     if (varBetween > varMax) {
       varMax = varBetween;
       lo = i;
       hi = i;
     } else if (varBetween == varMax) {
-      /* Empty histogram bins leave wB, wF and sumB untouched, so the
-       * comparison is exact for the gap of a bimodal image. */
       hi = i;
     }
   }
@@ -450,10 +453,127 @@ static inline int clamp_threshold(int t) {
 #ifdef K_QUIRC_PIE
 void k_quirc_binarize_pie(uint8_t *pixels, int blocks, const uint8_t *t,
                           int t_stride);
+#ifdef CONFIG_IDF_TARGET_ESP32P4
+void k_quirc_invert_pie(uint8_t *pixels, int blocks);
+#endif
 #define K_QUIRC_BINARIZE_ALIGN 15
 #else
 #define K_QUIRC_BINARIZE_ALIGN 3
 #endif
+
+/* Deferred finder candidate recorded while a freshly binarized even row is
+ * still hot in L1D cache.  Drained through test_capstone() once the whole
+ * frame is binarized (so flood fills and cross-checks see rows below). */
+#define K_QUIRC_FINDER_CAND_MAX 384
+
+struct finder_cand {
+  int16_t x;
+  int16_t y;
+  int16_t pb[5];
+};
+
+/* Check 1:1:3:1:1 finder ratio for a completed run ending at white pixel x. */
+ALWAYS_INLINE bool finder_ratio_match(int r0, int r1, int r2, int r3, int r4) {
+  if (r2 <= r1 || r2 <= r3)
+    return false;
+  int avg = (r0 + r1 + r3 + r4) >> 2;
+  if (avg == 0)
+    avg = 1;
+  int err = (avg * 3) >> 2;
+  int lo = avg - err;
+  int hi = avg + err;
+  int lo3 = avg * 3 - err;
+  int hi3 = avg * 3 + err;
+  return r0 >= lo && r0 <= hi && r1 >= lo && r1 <= hi && r2 >= lo3 &&
+         r2 <= hi3 && r3 >= lo && r3 <= hi && r4 >= lo && r4 <= hi;
+}
+
+/* Word-resident run scanner on a strictly binary row (pixels in {0, 1}),
+ * called immediately after binarize_row() while the row sits in L1D cache.
+ * Skips aligned 4-pixel solid runs in one comparison and decodes mixed words
+ * in-register without unaligned reloads. */
+HOT_FUNC
+static void finder_scan_binary_row(const quirc_pixel_t *row, int w, int y,
+                                   struct finder_cand *cands, int max_cands,
+                                   int *cand_count, int *overflow_y) {
+  if (w <= 0)
+    return;
+
+  uint32_t cur = row[0] != QUIRC_PIXEL_WHITE;
+  uint32_t solid = cur ? 0x01010101u : 0u;
+  int start = 0;
+  int run_count = 0;
+  int r0 = 0, r1 = 0, r2 = 0, r3 = 0, r4 = 0;
+  int x = 0;
+
+#define EMIT_BIN_TRANSITION(pos, next_dark)                                    \
+  do {                                                                         \
+    r0 = r1;                                                                   \
+    r1 = r2;                                                                   \
+    r2 = r3;                                                                   \
+    r3 = r4;                                                                   \
+    r4 = (pos) - start;                                                        \
+    run_count++;                                                               \
+    if (!(next_dark) && run_count >= 5 &&                                      \
+        UNLIKELY(finder_ratio_match(r0, r1, r2, r3, r4))) {                    \
+      if (*cand_count >= max_cands) {                                          \
+        *overflow_y = y;                                                       \
+        return;                                                                \
+      }                                                                        \
+      struct finder_cand *fc = &cands[(*cand_count)++];                        \
+      fc->x = (int16_t)(pos);                                                  \
+      fc->y = (int16_t)y;                                                      \
+      fc->pb[0] = (int16_t)r0;                                                 \
+      fc->pb[1] = (int16_t)r1;                                                 \
+      fc->pb[2] = (int16_t)r2;                                                 \
+      fc->pb[3] = (int16_t)r3;                                                 \
+      fc->pb[4] = (int16_t)r4;                                                 \
+    }                                                                          \
+    cur = (next_dark);                                                         \
+    solid ^= 0x01010101u;                                                      \
+    start = (pos);                                                             \
+  } while (0)
+
+  if (K_QUIRC_LE_WORD_SCAN && sizeof(quirc_pixel_t) == 1) {
+    for (; x < w && ((uintptr_t)(row + x) & 3); x++) {
+      uint32_t px = row[x];
+      if (px != cur)
+        EMIT_BIN_TRANSITION(x, px);
+    }
+
+    for (; x + 4 <= w; x += 4) {
+      uint32_t v;
+      memcpy(&v, row + x, 4);
+      if (v == solid)
+        continue;
+      if (v == (solid ^ 0x01010101u)) {
+        EMIT_BIN_TRANSITION(x, cur ^ 1u);
+        continue;
+      }
+
+      uint32_t b0 = v & 0xffu;
+      if (b0 != cur)
+        EMIT_BIN_TRANSITION(x, b0);
+      uint32_t b1 = (v >> 8) & 0xffu;
+      if (b1 != cur)
+        EMIT_BIN_TRANSITION(x + 1, b1);
+      uint32_t b2 = (v >> 16) & 0xffu;
+      if (b2 != cur)
+        EMIT_BIN_TRANSITION(x + 2, b2);
+      uint32_t b3 = v >> 24;
+      if (b3 != cur)
+        EMIT_BIN_TRANSITION(x + 3, b3);
+    }
+  }
+
+  for (; x < w; x++) {
+    uint32_t px = row[x] != QUIRC_PIXEL_WHITE;
+    if (px != cur)
+      EMIT_BIN_TRANSITION(x, px);
+  }
+
+#undef EMIT_BIN_TRANSITION
+}
 
 /* Binarize a span against a constant threshold, t in 0..255, four pixels at
  * a time.  With H the top bit of every byte, (v | H) - (t & ~H) cannot borrow
@@ -566,6 +686,18 @@ static int histogram_tail(const uint32_t *hist, int bins, uint32_t total,
   return i;
 }
 
+static int histogram_tail16(const uint16_t *hist, int bins, uint32_t total,
+                            bool top) {
+  uint32_t beyond = 0;
+  int i = top ? bins - 1 : 0;
+  int last = top ? 0 : bins - 1;
+  int step = top ? -1 : 1;
+
+  while (i != last && (beyond += hist[i]) * 64 < total)
+    i += step;
+  return i;
+}
+
 /* Where along a mesh of `blocks` blocks of `size` a position falls: the block
  * whose centre precedes it, and how far towards the next it is, of 256.
  * Constant beyond the outermost centres. */
@@ -607,70 +739,22 @@ ALWAYS_INLINE void binarize_row(quirc_pixel_t *row, int w, const uint8_t *t) {
   binarize_span(row + tail, w - tail, cell[blocks]);
 }
 
-/* Binarize against `t`, the threshold where the white level is bin `white`,
- * scaled by the white level found around each pixel; `offset` is added after.
- */
+/* Interpolate t_local across empty blocks, then binarize every row.  When
+ * `cands` is non-NULL, even rows are scanned for finder candidates right after
+ * binarization while the row is still hot in L1D cache. */
 HOT_FUNC
-static void binarize_by_white_level(struct k_quirc *q, int t, int white,
-                                    int offset) {
+static void binarize_rows_from_mesh(struct k_quirc *q, int gx, int gy, int bw,
+                                    int bh, const int16_t *t_local, int t,
+                                    int offset, struct finder_cand *cands,
+                                    int max_cands, int *cand_count,
+                                    int *overflow_y) {
   int w = q->w;
   int h = q->h;
   quirc_pixel_t *pixels = q->pixels;
-  int gx = threshold_grid(w);
-  int gy = threshold_grid(h);
-  int bw = (w + gx - 1) / gx;
-  int bh = (h + gy - 1) / gy;
   int16_t t_block[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
-  int16_t t_local[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
 
-  /* A block's bins are 16 bits wide.  Derived from the image a block is 160
-   * pixels a side at most and takes under 3,000 samples, but a fixed grid of
-   * one block makes it the whole frame, and past 768 pixels a side every third
-   * pixel of an evenly lit page wraps a bin.  Such blocks are sampled more
-   * sparsely: the tails wanted are of a 64th of the samples, however many. */
-  int step = THRESHOLD_SAMPLE_STEP;
-  while (((bw + step - 1) / step) * ((bh + step - 1) / step) > UINT16_MAX)
-    step++;
-
-  /* A row of blocks at a time: its histograms fit the stack and the cache */
-  for (int by = 0; by < gy; by++) {
-    uint16_t hist[THRESHOLD_MAX_GRID][THRESHOLD_BINS];
-    int y1 = (by + 1) * bh < h ? (by + 1) * bh : h;
-
-    memset(hist, 0, sizeof(hist));
-    for (int y = by * bh; y < y1; y += step) {
-      const quirc_pixel_t *row = pixels + y * w;
-      for (int bx = 0; bx < gx; bx++) {
-        uint16_t *block = hist[bx];
-        int x1 = (bx + 1) * bw < w ? (bx + 1) * bw : w;
-        for (int x = bx * bw; x < x1; x += step)
-          block[row[x] >> THRESHOLD_BIN_SHIFT]++;
-      }
-    }
-
-    for (int bx = 0; bx < gx; bx++) {
-      uint32_t wide[THRESHOLD_BINS];
-      uint32_t total = 0;
-      for (int i = 0; i < THRESHOLD_BINS; i++) {
-        wide[i] = hist[bx][i];
-        total += wide[i];
-      }
-      int local = histogram_tail(wide, THRESHOLD_BINS, total, true);
-      int dark = histogram_tail(wide, THRESHOLD_BINS, total, false);
-      int level = t;
-      /* Without both classes a block is background or quiet zone, whose level
-       * says nothing of the light on the code.  Within two bins of the
-       * centre's it is the same light, measured twice.  Only dimmer is
-       * followed: the centre's threshold already clears anything brighter. */
-      if (2 * dark > local)
-        level = -1;
-      else if (white - local > THRESHOLD_SAME_LIGHT)
-        level = t * (2 * local + 1) / (2 * white + 1);
-      t_local[by * gx + bx] = (int16_t)level;
-    }
-  }
-
-  /* Those take after the blocks around them, or failing any, the centre */
+  /* Empty blocks take after the blocks around them, or failing any, the centre
+   */
   for (int by = 0; by < gy; by++) {
     for (int bx = 0; bx < gx; bx++) {
       int sum = 0;
@@ -729,13 +813,195 @@ static void binarize_by_white_level(struct k_quirc *q, int t, int white,
         cell_t[k] = (uint8_t)clamp_threshold(level + offset);
       }
     }
-    binarize_row(pixels + y * w, w, cell_t);
+    quirc_pixel_t *row = pixels + y * w;
+    binarize_row(row, w, cell_t);
+    if (cands && !(y & 1) && *overflow_y < 0)
+      finder_scan_binary_row(row, w, y, cands, max_cands, cand_count,
+                             overflow_y);
   }
+}
+
+/* Binarize against `t`, the threshold where the white level is bin `white`,
+ * scaled by the white level found around each pixel; `offset` is added after.
+ * Kept callable on its own for unit tests (test_threshold_grid.c). */
+HOT_FUNC __attribute__((unused)) static void
+binarize_by_white_level(struct k_quirc *q, int t, int white, int offset) {
+  int w = q->w;
+  int h = q->h;
+  quirc_pixel_t *pixels = q->pixels;
+  int gx = threshold_grid(w);
+  int gy = threshold_grid(h);
+  int bw = (w + gx - 1) / gx;
+  int bh = (h + gy - 1) / gy;
+  int16_t t_local[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
+
+  /* A block's bins are 16 bits wide.  Derived from the image a block is 160
+   * pixels a side at most and takes under 3,000 samples, but a fixed grid of
+   * one block makes it the whole frame, and past 768 pixels a side every third
+   * pixel of an evenly lit page wraps a bin.  Such blocks are sampled more
+   * sparsely: the tails wanted are of a 64th of the samples, however many. */
+  int step = THRESHOLD_SAMPLE_STEP;
+  while (((bw + step - 1) / step) * ((bh + step - 1) / step) > UINT16_MAX)
+    step++;
+
+  /* A row of blocks at a time: its histograms fit the stack and the cache */
+  for (int by = 0; by < gy; by++) {
+    uint16_t hist[THRESHOLD_MAX_GRID][THRESHOLD_BINS];
+    int y1 = (by + 1) * bh < h ? (by + 1) * bh : h;
+
+    memset(hist, 0, sizeof(hist));
+    for (int y = by * bh; y < y1; y += step) {
+      const quirc_pixel_t *row = pixels + y * w;
+      for (int bx = 0; bx < gx; bx++) {
+        uint16_t *block = hist[bx];
+        int x1 = (bx + 1) * bw < w ? (bx + 1) * bw : w;
+        for (int x = bx * bw; x < x1; x += step)
+          block[row[x] >> THRESHOLD_BIN_SHIFT]++;
+      }
+    }
+
+    for (int bx = 0; bx < gx; bx++) {
+      uint32_t total = 0;
+      for (int i = 0; i < THRESHOLD_BINS; i++)
+        total += hist[bx][i];
+      int local = histogram_tail16(hist[bx], THRESHOLD_BINS, total, true);
+      int dark = histogram_tail16(hist[bx], THRESHOLD_BINS, total, false);
+      int level = t;
+      /* Without both classes a block is background or quiet zone, whose level
+       * says nothing of the light on the code.  Within two bins of the
+       * centre's it is the same light, measured twice.  Only dimmer is
+       * followed: the centre's threshold already clears anything brighter. */
+      if (2 * dark > local)
+        level = -1;
+      else if (white - local > THRESHOLD_SAME_LIGHT)
+        level = t * (2 * local + 1) / (2 * white + 1);
+      t_local[by * gx + bx] = (int16_t)level;
+    }
+  }
+
+  binarize_rows_from_mesh(q, gx, gy, bw, bh, t_local, t, offset, NULL, 0, NULL,
+                          NULL);
+}
+
+/* Single-pass combined Otsu center histogram + white-level block histograms,
+ * followed by row binarization fused with even-row finder scanning. */
+HOT_FUNC
+static void threshold_and_scan_even(struct k_quirc *q,
+                                    struct finder_cand *cands, int max_cands,
+                                    int *cand_count, int *overflow_y) {
+  int w = q->w;
+  int h = q->h;
+  quirc_pixel_t *pixels = q->pixels;
+  int gx = threshold_grid(w);
+  int gy = threshold_grid(h);
+  int bw = (w + gx - 1) / gx;
+  int bh = (h + gy - 1) / gy;
+  int margin_x = (int)(w * K_QUIRC_THRESHOLD_MARGIN);
+  int margin_y = (int)(h * K_QUIRC_THRESHOLD_MARGIN);
+  int cx1 = w - margin_x;
+  int cy1 = h - margin_y;
+  int step = THRESHOLD_SAMPLE_STEP;
+  while (((bw + step - 1) / step) * ((bh + step - 1) / step) > UINT16_MAX)
+    step++;
+
+  uint32_t center_hist[256];
+  memset(center_hist, 0, sizeof(center_hist));
+  uint32_t center_samples = 0;
+
+  uint8_t local_bin[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
+  uint8_t dark_bin[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
+
+  for (int by = 0; by < gy; by++) {
+    uint16_t hist[THRESHOLD_MAX_GRID][THRESHOLD_BINS];
+    int y1 = (by + 1) * bh < h ? (by + 1) * bh : h;
+
+    memset(hist, 0, sizeof(hist));
+    for (int y = by * bh; y < y1; y += step) {
+      const quirc_pixel_t *row = pixels + y * w;
+      bool in_cy = (y >= margin_y && y < cy1);
+      for (int bx = 0; bx < gx; bx++) {
+        uint16_t *block = hist[bx];
+        int x0 = bx * bw;
+        int x1 = x0 + bw < w ? x0 + bw : w;
+        if (!in_cy || x1 <= margin_x || x0 >= cx1) {
+          int x = x0;
+          int s4 = step * 4;
+          for (; x + s4 <= x1; x += s4) {
+            block[row[x] >> THRESHOLD_BIN_SHIFT]++;
+            block[row[x + step] >> THRESHOLD_BIN_SHIFT]++;
+            block[row[x + step * 2] >> THRESHOLD_BIN_SHIFT]++;
+            block[row[x + step * 3] >> THRESHOLD_BIN_SHIFT]++;
+          }
+          for (; x < x1; x += step)
+            block[row[x] >> THRESHOLD_BIN_SHIFT]++;
+        } else if (x0 >= margin_x && x1 <= cx1) {
+          int x = x0;
+          for (; x < x1; x += step) {
+            quirc_pixel_t p = row[x];
+            block[p >> THRESHOLD_BIN_SHIFT]++;
+            center_hist[p]++;
+          }
+          center_samples += (uint32_t)((x1 - x0 + step - 1) / step);
+        } else {
+          for (int x = x0; x < x1; x += step) {
+            quirc_pixel_t p = row[x];
+            block[p >> THRESHOLD_BIN_SHIFT]++;
+            if (x >= margin_x && x < cx1) {
+              center_hist[p]++;
+              center_samples++;
+            }
+          }
+        }
+      }
+    }
+
+    for (int bx = 0; bx < gx; bx++) {
+      uint32_t total = 0;
+      for (int i = 0; i < THRESHOLD_BINS; i++)
+        total += hist[bx][i];
+      local_bin[by * gx + bx] =
+          (uint8_t)histogram_tail16(hist[bx], THRESHOLD_BINS, total, true);
+      dark_bin[by * gx + bx] =
+          (uint8_t)histogram_tail16(hist[bx], THRESHOLD_BINS, total, false);
+    }
+  }
+
+  /* Fallback on tiny frames where `step` skipped the central margin */
+  if (UNLIKELY(center_samples == 0)) {
+    center_samples =
+        histogram_rect(pixels, w, margin_x, margin_y, cx1, cy1, center_hist);
+  }
+
+  int t = otsu_threshold(center_hist, center_samples);
+  int white = histogram_tail(center_hist, 256, center_samples, true) >>
+              THRESHOLD_BIN_SHIFT;
+  int offset = 0;
+#ifdef K_QUIRC_ADAPTIVE_THRESHOLD
+  offset = q->threshold_offset;
+#endif
+
+  int16_t t_local[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
+  for (int idx = 0; idx < gx * gy; idx++) {
+    int local = local_bin[idx];
+    int dark = dark_bin[idx];
+    int level = t;
+    if (2 * dark > local)
+      level = -1;
+    else if (white - local > THRESHOLD_SAME_LIGHT)
+      level = t * (2 * local + 1) / (2 * white + 1);
+    t_local[idx] = (int16_t)level;
+  }
+
+  binarize_rows_from_mesh(q, gx, gy, bw, bh, t_local, t, offset, cands,
+                          max_cands, cand_count, overflow_y);
 }
 #endif /* K_QUIRC_BILINEAR_THRESHOLD */
 
+#ifndef K_QUIRC_BILINEAR_THRESHOLD
 HOT_FUNC
-static void threshold(struct k_quirc *q) {
+static void threshold_and_scan_even(struct k_quirc *q,
+                                    struct finder_cand *cands, int max_cands,
+                                    int *cand_count, int *overflow_y) {
   int w = q->w;
   int h = q->h;
   int margin_x = (int)(w * K_QUIRC_THRESHOLD_MARGIN);
@@ -749,14 +1015,16 @@ static void threshold(struct k_quirc *q) {
 #ifdef K_QUIRC_ADAPTIVE_THRESHOLD
   offset = q->threshold_offset;
 #endif
-
-#ifdef K_QUIRC_BILINEAR_THRESHOLD
-  int white = histogram_tail(histogram, 256, sampled_pixels, true);
-  binarize_by_white_level(q, t, white >> THRESHOLD_BIN_SHIFT, offset);
-#else
-  binarize_span(q->pixels, w * h, clamp_threshold(t + offset));
-#endif
+  int level = clamp_threshold(t + offset);
+  for (int y = 0; y < h; y++) {
+    quirc_pixel_t *row = q->pixels + y * w;
+    binarize_span(row, w, level);
+    if (cands && !(y & 1) && *overflow_y < 0)
+      finder_scan_binary_row(row, w, y, cands, max_cands, cand_count,
+                             overflow_y);
+  }
 }
+#endif
 
 #ifdef K_QUIRC_INVERTED_RETRY
 /*
@@ -776,6 +1044,15 @@ static void invert_binarized(struct k_quirc *q) {
   size_t i = 0;
 
   if (sizeof(quirc_pixel_t) == 1) {
+#if defined(K_QUIRC_PIE) && defined(CONFIG_IDF_TARGET_ESP32P4)
+    for (; i < n && ((uintptr_t)(p + i) & 15); i++)
+      p[i] = p[i] ? QUIRC_PIXEL_WHITE : QUIRC_PIXEL_BLACK;
+    if (n - i >= 16) {
+      int blocks = (int)((n - i) / 16);
+      k_quirc_invert_pie(p + i, blocks);
+      i += (size_t)blocks * 16;
+    }
+#endif
     /* Four pixels at a time: the top bit of a byte of `nonzero` is set where
      * the pixel is, exactly - no carry leaves a byte */
     const uint32_t L = 0x7f7f7f7fu;
@@ -794,7 +1071,7 @@ static void invert_binarized(struct k_quirc *q) {
 #endif
 
 HOT_FUNC
-static int region_code(struct k_quirc *q, int x, int y) {
+static int region_code_capped(struct k_quirc *q, int x, int y, int max_area) {
   int pixel;
   struct quirc_region *box;
   int region;
@@ -804,9 +1081,10 @@ static int region_code(struct k_quirc *q, int x, int y) {
 
   pixel = q->pixels[y * q->w + x];
 
-  /* A fill that ran out of stack leaves its pixels labelled and its area at
-   * 0.  That is no region when the fill gives up, below, and none when the
-   * label is met again: whatever bounds an area would otherwise pass it. */
+  /* A fill that ran out of stack or exceeded its cap leaves its pixels
+   * labelled and its area at 0.  That is no region when the fill gives up,
+   * below, and none when the label is met again: whatever bounds an area
+   * would otherwise pass it. */
   if (pixel >= QUIRC_PIXEL_REGION)
     return q->regions[pixel].count ? pixel : -1;
 
@@ -825,8 +1103,12 @@ static int region_code(struct k_quirc *q, int x, int y) {
   box->seed.y = y;
   box->capstone = -1;
 
-  flood_fill_seed(q, box, pixel, region);
+  flood_fill_seed(q, box, pixel, region, max_area);
   return box->count ? region : -1;
+}
+
+static int region_code(struct k_quirc *q, int x, int y) {
+  return region_code_capped(q, x, y, INT_MAX);
 }
 
 /* A corner search: the best score and every point that reached it.  Blur
@@ -1032,25 +1314,35 @@ static void record_capstone(struct k_quirc *q, int ring, int stone) {
 }
 
 /* Length of the dark (or light) run from (x, y) along (dx, dy), excluding
- * (x, y) itself */
-static int line_run(const struct k_quirc *q, int x, int y, int dx, int dy,
-                    bool dark) {
+ * (x, y) itself, stopping once `limit` steps are reached. */
+ALWAYS_INLINE int line_run_bounded(const struct k_quirc *q, int x, int y,
+                                   int dx, int dy, bool dark, int limit) {
   const quirc_pixel_t *p = q->pixels + y * q->w + x;
   int stride = dy * q->w + dx;
   int room_x = dx > 0 ? q->w - 1 - x : dx < 0 ? x : INT_MAX;
   int room_y = dy > 0 ? q->h - 1 - y : dy < 0 ? y : INT_MAX;
   int room = room_x < room_y ? room_x : room_y;
+  if (room > limit)
+    room = limit;
   int n = 0;
 
-  while (n < room && (p[stride] != QUIRC_PIXEL_WHITE) == dark) {
-    p += stride;
-    n++;
+  if (dark) {
+    while (n < room && p[stride] != QUIRC_PIXEL_WHITE) {
+      p += stride;
+      n++;
+    }
+  } else {
+    while (n < room && p[stride] == QUIRC_PIXEL_WHITE) {
+      p += stride;
+      n++;
+    }
   }
   return n;
 }
 
 /* Does the line through (x, y) along (dx, dy) read a finder's 1:1:3:1:1, with
- * (x, y) in the stone?  `mid` gets the stone's middle, in steps from (x, y).
+ * (x, y) in the stone?  `mid` gets the stone's middle, in steps from (x, y),
+ * and `stone_len` gets run[2].
  *
  * Dense data matches a row by chance hundreds of times a frame; each match
  * cost flood fills and region labels, until none were left for the finders
@@ -1058,81 +1350,123 @@ static int line_run(const struct k_quirc *q, int x, int y, int dx, int dy,
  * its centre shows the same ratio, and data rarely does that four times.  The
  * runs are judged against their span of seven modules, which a fattened
  * binarization leaves alone, and loosely: a finder two pixels to the module
- * quantizes badly. */
+ * quantizes badly.
+ *
+ * The acceptance bounds 14*run[2] >= 4*span and 28*run[k] <= 8*span imply
+ * run[k] <= (8/28)*(14/4)*run[2] == run[2] for every k != 2, so outer runs
+ * never need to scan past run[2] + 1 and can reject immediately on 0 or
+ * > run[2], avoiding long vertical/diagonal walks across PSRAM. */
 static bool finder_cross_section(const struct k_quirc *q, int x, int y, int dx,
-                                 int dy, int *mid) {
+                                 int dy, int *mid, int *stone_len) {
   int run[5]; /* ring, gap, stone, gap, ring */
-  int back = line_run(q, x, y, -dx, -dy, true);
-  int fwd = line_run(q, x, y, dx, dy, true);
+  int back = line_run_bounded(q, x, y, -dx, -dy, true, INT_MAX);
+  int fwd = line_run_bounded(q, x, y, dx, dy, true, INT_MAX);
   int bx = x - back * dx, by = y - back * dy;
   int fx = x + fwd * dx, fy = y + fwd * dy;
 
-  run[2] = back + fwd + 1;
-  run[1] = line_run(q, bx, by, -dx, -dy, false);
-  run[3] = line_run(q, fx, fy, dx, dy, false);
-  run[0] = line_run(q, bx - run[1] * dx, by - run[1] * dy, -dx, -dy, true);
-  run[4] = line_run(q, fx + run[3] * dx, fy + run[3] * dy, dx, dy, true);
+  int r2 = back + fwd + 1;
+  int lim = r2 + 1;
+  run[2] = r2;
+
+  run[1] = line_run_bounded(q, bx, by, -dx, -dy, false, lim);
+  if (run[1] == 0 || run[1] > r2)
+    return false;
+  run[3] = line_run_bounded(q, fx, fy, dx, dy, false, lim);
+  if (run[3] == 0 || run[3] > r2)
+    return false;
+  run[0] = line_run_bounded(q, bx - run[1] * dx, by - run[1] * dy, -dx, -dy,
+                            true, lim);
+  if (run[0] == 0 || run[0] > r2)
+    return false;
+  run[4] = line_run_bounded(q, fx + run[3] * dx, fy + run[3] * dy, dx, dy, true,
+                            lim);
+  if (run[4] == 0 || run[4] > r2)
+    return false;
+
   *mid = (fwd - back) / 2;
+  if (stone_len)
+    *stone_len = r2;
 
   /* A gap or ring of 1/4 to 2 modules, a stone of 2 to 4.5 */
   int span = run[0] + run[1] + run[2] + run[3] + run[4];
-  for (int i = 0; i < 5; i++) {
-    if (i == 2 ? (14 * run[i] < 4 * span || 14 * run[i] > 9 * span)
-               : (28 * run[i] < span || 28 * run[i] > 8 * span))
-      return false;
-  }
+  if (14 * r2 < 4 * span || 14 * r2 > 9 * span)
+    return false;
+  int max8 = 8 * span;
+  if (28 * run[0] < span || 28 * run[0] > max8 || 28 * run[1] < span ||
+      28 * run[1] > max8 || 28 * run[3] < span || 28 * run[3] > max8 ||
+      28 * run[4] < span || 28 * run[4] > max8)
+    return false;
   return true;
 }
 
 /* The column through a candidate's stone finds the finder's middle row, that
  * row its centre, and the diagonals through the centre confirm it. */
-static bool finder_cross_check(const struct k_quirc *q, int x, int y) {
+static bool finder_cross_check(const struct k_quirc *q, int x, int y,
+                               int *v_stone, int *h_stone) {
   int mid;
 
-  if (!finder_cross_section(q, x, y, 0, 1, &mid))
+  if (!finder_cross_section(q, x, y, 0, 1, &mid, v_stone))
     return false;
   y += mid;
-  if (!finder_cross_section(q, x, y, 1, 0, &mid))
+  if (!finder_cross_section(q, x, y, 1, 0, &mid, h_stone))
     return false;
   x += mid;
-  return finder_cross_section(q, x, y, 1, 1, &mid) &&
-         finder_cross_section(q, x, y, 1, -1, &mid);
+  return finder_cross_section(q, x, y, 1, 1, &mid, NULL) &&
+         finder_cross_section(q, x, y, 1, -1, &mid, NULL);
 }
 
-static void test_capstone(struct k_quirc *q, int x, int y, int *pb) {
+/* Kept out-of-line so finder_scan() stays small, register-resident, and free
+ * of the stack canary and callee-saved spills required by record_capstone(). */
+__attribute__((noinline)) static void test_capstone(struct k_quirc *q, int x,
+                                                    int y, const int *pb) {
   int ring_right_x = x - pb[4];
   int ring_left_x = x - pb[4] - pb[3] - pb[2] - pb[1] - pb[0];
   int stone_x = x - pb[4] - pb[3] - pb[2];
 
   /* Every row through a finder is a candidate; all but the first find it
-   * already recorded. */
+   * already recorded (or previously overflowed/capped with count == 0). */
   int seen = q->pixels[y * q->w + stone_x];
-  if (seen >= QUIRC_PIXEL_REGION && q->regions[seen].capstone >= 0)
+  if (seen >= QUIRC_PIXEL_REGION &&
+      (q->regions[seen].capstone >= 0 || q->regions[seen].count == 0))
     return;
 
-  if (!finder_cross_check(q, stone_x + pb[2] / 2, y))
+  int v_stone = 0, h_stone = 0;
+  if (!finder_cross_check(q, stone_x + pb[2] / 2, y, &v_stone, &h_stone))
     return;
 
-  int ring_right = region_code(q, ring_right_x, y);
-  int ring_left = region_code(q, ring_left_x, y);
-
-  if (ring_left < 0 || ring_right < 0)
-    return;
-
-  if (ring_left != ring_right)
-    return;
-
-  int stone = region_code(q, stone_x, y);
+  /* Flood the inner stone first: a real finder's stone is an isolated 3x3
+   * module square, whereas a false positive's outer ring is often bridged into
+   * the entire QR data matrix or dark background.  Once the stone's area is
+   * known, the ratio test (stone*100 / ring >= 5) fixes an exact upper bound
+   * of 20 * stone->count on any acceptable ring. */
+  int64_t stone_cap64 = (int64_t)h_stone * (int64_t)v_stone * 8 + 64;
+  int stone_cap = stone_cap64 > INT_MAX ? INT_MAX : (int)stone_cap64;
+  int stone = region_code_capped(q, stone_x, y, stone_cap);
   if (stone < 0)
     return;
 
-  if (ring_left == stone)
+  struct quirc_region *stone_reg = &q->regions[stone];
+  if (stone_reg->capstone >= 0)
     return;
 
-  struct quirc_region *stone_reg = &q->regions[stone];
+  /* If the stone already reached either ring pixel, they are the same region */
+  if (q->pixels[y * q->w + ring_right_x] == stone ||
+      q->pixels[y * q->w + ring_left_x] == stone)
+    return;
+
+  int ring_cap =
+      stone_reg->count > INT_MAX / 20 ? INT_MAX : stone_reg->count * 20;
+  int ring_right = region_code_capped(q, ring_right_x, y, ring_cap);
+  if (ring_right < 0 || ring_right == stone)
+    return;
+
+  int ring_left = region_code_capped(q, ring_left_x, y, ring_cap);
+  if (ring_left != ring_right)
+    return;
+
   struct quirc_region *ring_reg = &q->regions[ring_left];
 
-  if (stone_reg->capstone >= 0 || ring_reg->capstone >= 0)
+  if (ring_reg->capstone >= 0)
     return;
 
   if (ring_reg->count <= 0)
@@ -1145,73 +1479,127 @@ static void test_capstone(struct k_quirc *q, int x, int y, int *pb) {
   record_capstone(q, ring_left, stone);
 }
 
+HOT_FUNC
 static void finder_scan(struct k_quirc *q, int y) {
-  quirc_pixel_t *row = q->pixels + y * q->w;
+  const quirc_pixel_t *row = q->pixels + y * q->w;
   int w = q->w;
-  int run_count = 0;
-  int pb[5];
+  if (w <= 0)
+    return;
 
-  memset(pb, 0, sizeof(pb));
-
-  quirc_pixel_t color = row[0];
+  uint32_t cur_dark = row[0] != QUIRC_PIXEL_WHITE;
+  uint32_t solid = cur_dark ? 0x01010101u : 0u;
   int start = 0;
+  int run_count = 0;
+  int r0 = 0, r1 = 0, r2 = 0, r3 = 0, r4 = 0;
+  int x = 0;
 
-  for (;;) {
-    /* Word-at-a-time scan to the end of the current run */
-    int x = row_run_end(row, start + 1, w, color);
-    if (x >= w)
-      break; /* last run of the row never completes */
+#define EMIT_ROW_TRANSITION(pos, next_dark)                                    \
+  do {                                                                         \
+    r0 = r1;                                                                   \
+    r1 = r2;                                                                   \
+    r2 = r3;                                                                   \
+    r3 = r4;                                                                   \
+    r4 = (pos) - start;                                                        \
+    run_count++;                                                               \
+    if (!(next_dark) && run_count >= 5 &&                                      \
+        UNLIKELY(finder_ratio_match(r0, r1, r2, r3, r4))) {                    \
+      int pb[5] = {r0, r1, r2, r3, r4};                                        \
+      test_capstone(q, (pos), y, pb);                                          \
+    }                                                                          \
+    cur_dark = (next_dark);                                                    \
+    solid ^= 0x01010101u;                                                      \
+    start = (pos);                                                             \
+  } while (0)
 
-    pb[0] = pb[1];
-    pb[1] = pb[2];
-    pb[2] = pb[3];
-    pb[3] = pb[4];
-    pb[4] = x - start;
-    run_count++;
-
-    quirc_pixel_t next_color = row[x];
-
-    if (!next_color && run_count >= 5) {
-      int avg = (pb[0] + pb[1] + pb[3] + pb[4]) >> 2;
-      if (avg == 0)
-        avg = 1;
-      int err = (avg * 3) >> 2;
-
-      /* Check 1:1:3:1:1 finder pattern ratio */
-      int lo = avg - err;
-      int hi = avg + err;
-      int lo3 = avg * 3 - err;
-      int hi3 = avg * 3 + err;
-
-      if (pb[0] >= lo && pb[0] <= hi && pb[1] >= lo && pb[1] <= hi &&
-          pb[2] >= lo3 && pb[2] <= hi3 && pb[3] >= lo && pb[3] <= hi &&
-          pb[4] >= lo && pb[4] <= hi) {
-        test_capstone(q, x, y, pb);
-      }
+  if (K_QUIRC_LE_WORD_SCAN && sizeof(quirc_pixel_t) == 1) {
+    for (; x < w && ((uintptr_t)(row + x) & 3); x++) {
+      uint32_t d = row[x] != QUIRC_PIXEL_WHITE;
+      if (d != cur_dark)
+        EMIT_ROW_TRANSITION(x, d);
     }
 
-    color = next_color;
-    start = x;
+    for (; x + 4 <= w; x += 4) {
+      uint32_t v;
+      memcpy(&v, row + x, 4);
+      if (v == solid)
+        continue;
+      if (v == (solid ^ 0x01010101u)) {
+        EMIT_ROW_TRANSITION(x, cur_dark ^ 1u);
+        continue;
+      }
+
+      uint32_t d0 = (v & 0xffu) != 0;
+      if (d0 != cur_dark)
+        EMIT_ROW_TRANSITION(x, d0);
+      uint32_t d1 = ((v >> 8) & 0xffu) != 0;
+      if (d1 != cur_dark)
+        EMIT_ROW_TRANSITION(x + 1, d1);
+      uint32_t d2 = ((v >> 16) & 0xffu) != 0;
+      if (d2 != cur_dark)
+        EMIT_ROW_TRANSITION(x + 2, d2);
+      uint32_t d3 = (v >> 24) != 0;
+      if (d3 != cur_dark)
+        EMIT_ROW_TRANSITION(x + 3, d3);
+    }
   }
+
+  for (; x < w; x++) {
+    uint32_t d = row[x] != QUIRC_PIXEL_WHITE;
+    if (d != cur_dark)
+      EMIT_ROW_TRANSITION(x, d);
+  }
+
+#undef EMIT_ROW_TRANSITION
 }
 
 /* Cells of the 5x5 alignment pattern that disagree with the image around a
- * centre, 16.16, a module being (ux, uy) along u and (vx, vy) along v.  The
- * pattern is symmetric, so which way the axes run is moot. */
-static int alignment_pattern_errors(const struct k_quirc *q, int px, int py,
-                                    int ux, int uy, int vx, int vy) {
+ * centre, 16.16, a module being (ux, uy) along u and (vx, vy) along v.  Aborts
+ * as soon as errors exceed `limit`.  Checks centre (dark), then the 8 white
+ * ring cells, then the 16 outer dark cells so mismatches exit early. */
+ALWAYS_INLINE int alignment_pattern_errors_limited(const struct k_quirc *q,
+                                                   int px, int py, int ux,
+                                                   int uy, int vx, int vy,
+                                                   int limit) {
+  const quirc_pixel_t *pixels = q->pixels;
+  const unsigned w = (unsigned)q->w;
+  const unsigned h = (unsigned)q->h;
   int errors = 0;
 
-  for (int j = -2; j <= 2; j++) {
-    for (int i = -2; i <= 2; i++) {
-      int x = (px + i * ux + j * vx) >> 16;
-      int y = (py + i * uy + j * vy) >> 16;
-      int ring = abs(i) > abs(j) ? abs(i) : abs(j);
-      bool dark = x >= 0 && y >= 0 && x < q->w && y < q->h &&
-                  q->pixels[y * q->w + x] != QUIRC_PIXEL_WHITE;
-      errors += dark != (ring != 1);
+  /* Centre cell (0, 0): must be dark */
+  {
+    unsigned x = (unsigned)(px >> 16);
+    unsigned y = (unsigned)(py >> 16);
+    if (!(x < w && y < h && pixels[y * w + x] != QUIRC_PIXEL_WHITE)) {
+      if (++errors > limit)
+        return errors;
     }
   }
+
+  /* Inner white ring (8 cells): must be light */
+  static const int8_t ring1[8][2] = {{-1, -1}, {0, -1}, {1, -1}, {-1, 0},
+                                     {1, 0},   {-1, 1}, {0, 1},  {1, 1}};
+  for (int k = 0; k < 8; k++) {
+    unsigned x = (unsigned)((px + ring1[k][0] * ux + ring1[k][1] * vx) >> 16);
+    unsigned y = (unsigned)((py + ring1[k][0] * uy + ring1[k][1] * vy) >> 16);
+    if (x < w && y < h && pixels[y * w + x] != QUIRC_PIXEL_WHITE) {
+      if (++errors > limit)
+        return errors;
+    }
+  }
+
+  /* Outer dark ring (16 cells): must be dark */
+  static const int8_t ring2[16][2] = {
+      {-2, -2}, {-1, -2}, {0, -2}, {1, -2}, {2, -2}, {-2, -1}, {2, -1}, {-2, 0},
+      {2, 0},   {-2, 1},  {2, 1},  {-2, 2}, {-1, 2}, {0, 2},   {1, 2},  {2, 2}};
+  for (int k = 0; k < 16; k++) {
+    unsigned x = (unsigned)((px + ring2[k][0] * ux + ring2[k][1] * vx) >> 16);
+    unsigned y = (unsigned)((py + ring2[k][0] * uy + ring2[k][1] * vy) >> 16);
+    if (!(x < w && y < h && pixels[y * w + x] != QUIRC_PIXEL_WHITE)) {
+      if (++errors > limit)
+        return errors;
+    }
+  }
+
   return errors;
 }
 
@@ -1288,17 +1676,31 @@ static void find_alignment_pattern(struct k_quirc *q, int index) {
 
   if (reach < 6)
     reach = 6;
-  for (int j = -reach; j <= reach; j++) {
-    for (int i = -reach; i <= reach; i++) {
-      int errors = alignment_pattern_errors(q, x0 + i * ux + j * vx,
-                                            y0 + i * uy + j * vy, 2 * ux,
-                                            2 * uy, 2 * vx, 2 * vy);
-      int d = i * i + j * j;
-      if (errors < best || (errors == best && d < best_d)) {
-        best = errors;
-        best_i = i;
-        best_j = j;
-        best_d = d;
+  const int ux2 = 2 * ux, uy2 = 2 * uy, vx2 = 2 * vx, vy2 = 2 * vy;
+
+  /* Expand in concentric rings from (0, 0) so `best` drops early (usually to
+   * 0), letting later positions abort on their first mismatching cell. */
+  for (int rad = 0; rad <= reach; rad++) {
+    if (best == 0 && rad * rad >= best_d)
+      break;
+    for (int j = -rad; j <= rad; j++) {
+      int i_step = (j == -rad || j == rad) ? 1 : (2 * rad);
+      for (int i = -rad; i <= rad; i += i_step) {
+        int d = i * i + j * j;
+        int limit = (best > ALIGNMENT_PATTERN_MAX_ERRORS)
+                        ? ALIGNMENT_PATTERN_MAX_ERRORS
+                        : (d < best_d ? best : best - 1);
+        if (limit < 0)
+          continue;
+        int errors = alignment_pattern_errors_limited(q, x0 + i * ux + j * vx,
+                                                      y0 + i * uy + j * vy, ux2,
+                                                      uy2, vx2, vy2, limit);
+        if (errors < best || (errors == best && d < best_d)) {
+          best = errors;
+          best_i = i;
+          best_j = j;
+          best_d = d;
+        }
       }
     }
   }
@@ -1310,9 +1712,9 @@ static void find_alignment_pattern(struct k_quirc *q, int index) {
   int n = 0, sum_i = 0, sum_j = 0;
   for (int j = best_j - 1; j <= best_j + 1; j++) {
     for (int i = best_i - 1; i <= best_i + 1; i++) {
-      if (alignment_pattern_errors(q, x0 + i * ux + j * vx,
-                                   y0 + i * uy + j * vy, 2 * ux, 2 * uy, 2 * vx,
-                                   2 * vy) != best)
+      if (alignment_pattern_errors_limited(q, x0 + i * ux + j * vx,
+                                           y0 + i * uy + j * vy, ux2, uy2, vx2,
+                                           vy2, best) != best)
         continue;
       sum_i += i;
       sum_j += j;
@@ -1406,35 +1808,55 @@ static int fitness_line(const struct k_quirc *q, const struct sample_steps *s,
   const unsigned w = (unsigned)q->w;
   const unsigned h = (unsigned)q->h;
   const int xu = s->xu, xv = s->xv, yu = s->yu, yv = s->yv;
+  const int xu2 = 2 * xu, yu2 = 2 * yu;
+  const int xv2 = 2 * xv, yv2 = 2 * yv;
+  const int xuv = xu + xv, yuv = yu + yv;
+  const int xuv2 = 2 * xuv, yuv2 = 2 * yuv;
   const int reach_x = s->reach_x, reach_y = s->reach_y;
+  const int max_cx = (int)w - 2 * reach_x - 1;
+  const int max_cy = (int)h - 2 * reach_y - 1;
+  const bool room_ok = (max_cx > 0) && (max_cy > 0);
   const float *c = k->c + (dir & 1);
   const bool back = dir & 2;
   const float nx_step = back ? -c[0] : c[0];
   const float ny_step = back ? -c[3] : c[3];
   const float den_step = back ? -c[6] : c[6];
   float nx = k->nx, ny = k->ny, den = k->den;
+  float nx_s = nx * 65536.0f, ny_s = ny * 65536.0f;
+  const float nx_step_s = nx_step * 65536.0f;
+  const float ny_step_s = ny_step * 65536.0f;
+  float inv = 1.0f / den;
+  const float abs_den_step = fabsf(den_step);
   int score = 0;
 
   for (int i = 0; i < n; i++) {
-    float inv = 65536.0f / den;
-    float px = nx * inv;
-    float py = ny * inv;
+    if (i > 0) {
+      /* One Newton-Raphson step tracks 1/den accurately when den moves slowly;
+       * fall back to a real divide near a vanishing denominator. */
+      if (LIKELY(abs_den_step <= 0.05f * fabsf(den)))
+        inv *= 2.0f - den * inv;
+      else
+        inv = 1.0f / den;
+    }
+    float px = nx_s * inv;
+    float py = ny_s * inv;
 
     /* Cells far outside the image score nothing, and would overflow below */
     if (fabsf(px) + fabsf(py) < 8192.0f * 65536.0f) {
-      int fx = (int)px + 32768 - xu - xv; /* first sample; 32768 rounds */
-      int fy = (int)py + 32768 - yu - yv;
-      unsigned cx = (unsigned)(((int)px >> 16) - reach_x);
-      unsigned cy = (unsigned)(((int)py >> 16) - reach_y);
+      int ipx = (int)px;
+      int ipy = (int)py;
+      int fx = ipx + 32768 - xuv; /* first sample; 32768 rounds */
+      int fy = ipy + 32768 - yuv;
+      unsigned cx = (unsigned)((ipx >> 16) - reach_x);
+      unsigned cy = (unsigned)((ipy >> 16) - reach_y);
       int cell = 0;
 
-      if (LIKELY(cx < w - 2 * reach_x - 1 && cy < h - 2 * reach_y - 1 &&
-                 w > 2u * reach_x + 1 && h > 2u * reach_y + 1)) {
+      if (LIKELY(room_ok && cx < (unsigned)max_cx && cy < (unsigned)max_cy)) {
         cell = dark_at(pixels, w, fx, fy) +
-               dark_at(pixels, w, fx + 2 * xu, fy + 2 * yu) +
-               dark_at(pixels, w, fx + xu + xv, fy + yu + yv) +
-               dark_at(pixels, w, fx + 2 * xv, fy + 2 * yv) +
-               dark_at(pixels, w, fx + 2 * (xu + xv), fy + 2 * (yu + yv));
+               dark_at(pixels, w, fx + xu2, fy + yu2) +
+               dark_at(pixels, w, fx + xuv, fy + yuv) +
+               dark_at(pixels, w, fx + xv2, fy + yv2) +
+               dark_at(pixels, w, fx + xuv2, fy + yuv2);
         cell = 2 * cell - 5;
       } else {
         for (int j = 0; j < 3; j++) {
@@ -1451,13 +1873,13 @@ static int fitness_line(const struct k_quirc *q, const struct sample_steps *s,
       score += (alternate && !(i & 1)) ? -cell : cell;
     }
 
-    nx += nx_step;
-    ny += ny_step;
+    nx_s += nx_step_s;
+    ny_s += ny_step_s;
     den += den_step;
   }
 
-  k->nx = nx;
-  k->ny = ny;
+  k->nx = nx + (float)n * nx_step;
+  k->ny = ny + (float)n * ny_step;
   k->den = den;
   return score;
 }
@@ -1522,39 +1944,89 @@ static int fitness_timing(const struct k_quirc *q, const float *c, int x, int y,
   return score;
 }
 
-static int fitness_all(const struct k_quirc *q, int index) {
+static int fitness_total_cells(int gs, int version, int *out_ap_count,
+                               int *out_stride) {
+  int total = 2 * (gs - 14) + 3 * 49;
+  int ap_count = 0;
+  int stride = 1;
+
+  if (version >= 0 && version <= QUIRC_MAX_VERSION) {
+    const struct quirc_version_info *info = &quirc_version_db[version];
+    while ((ap_count < QUIRC_MAX_ALIGNMENT) && info->apat[ap_count])
+      ap_count++;
+    if (ap_count >= 3)
+      total += 2 * (ap_count - 2) * 25;
+    stride = (ap_count >= 4) ? 2 : 1;
+    if (ap_count >= 2) {
+      int n = (ap_count - 2) / stride + 1;
+      total += n * n * 25;
+    }
+  }
+  *out_ap_count = ap_count;
+  *out_stride = stride;
+  return total;
+}
+
+/* Score all known patterns, returning early as soon as even a perfect +5 on
+ * every remaining cell cannot beat `floor_score`.  Patterns farthest from the
+ * origin are scored first so poor perspective adjustments fail fast. */
+static int fitness_all(const struct k_quirc *q, int index, int floor_score) {
   const struct quirc_grid *qr = &q->grids[index];
   const float *c = qr->c;
   int gs = qr->grid_size;
   int version = (gs - 17) / 4;
-  int ap_count;
+  int ap_count, stride;
+  int rem = fitness_total_cells(gs, version, &ap_count, &stride);
+  int score = 0;
 
-  int score = fitness_timing(q, c, 7, 6, DIR_U, gs - 14) +
-              fitness_timing(q, c, 6, 7, DIR_V, gs - 14) +
-              fitness_capstone(q, c, 0, 0) + fitness_capstone(q, c, gs - 7, 0) +
-              fitness_capstone(q, c, 0, gs - 7);
+  if (ap_count >= 2) {
+    const struct quirc_version_info *info = &quirc_version_db[version];
+    /* Up to 36 inner patterns over-determine an eight-parameter map; every
+     * other one will do, counted back from the far corner, whose pattern is
+     * the only anchor there. */
+    for (int i = ap_count - 1; i >= 1; i -= stride) {
+      for (int j = ap_count - 1; j >= 1; j -= stride) {
+        score += fitness_apat(q, c, info->apat[i], info->apat[j]);
+        rem -= 25;
+        if (score + 5 * rem <= floor_score)
+          return INT_MIN;
+      }
+    }
 
-  if (version < 0 || version > QUIRC_MAX_VERSION)
-    return score;
-
-  const struct quirc_version_info *info = &quirc_version_db[version];
-  ap_count = 0;
-  while ((ap_count < QUIRC_MAX_ALIGNMENT) && info->apat[ap_count])
-    ap_count++;
-
-  for (int i = 1; i + 1 < ap_count; i++) {
-    score += fitness_apat(q, c, 6, info->apat[i]);
-    score += fitness_apat(q, c, info->apat[i], 6);
+    for (int i = 1; i + 1 < ap_count; i++) {
+      score += fitness_apat(q, c, 6, info->apat[i]);
+      rem -= 25;
+      if (score + 5 * rem <= floor_score)
+        return INT_MIN;
+      score += fitness_apat(q, c, info->apat[i], 6);
+      rem -= 25;
+      if (score + 5 * rem <= floor_score)
+        return INT_MIN;
+    }
   }
 
-  /* Up to 36 inner patterns over-determine an eight-parameter map; every
-   * other one will do, counted back from the far corner, whose pattern is the
-   * only anchor there. */
-  int stride = (ap_count >= 4) ? 2 : 1;
-  for (int i = ap_count - 1; i >= 1; i -= stride)
-    for (int j = ap_count - 1; j >= 1; j -= stride)
-      score += fitness_apat(q, c, info->apat[i], info->apat[j]);
+  score += fitness_capstone(q, c, gs - 7, 0);
+  rem -= 49;
+  if (score + 5 * rem <= floor_score)
+    return INT_MIN;
 
+  score += fitness_capstone(q, c, 0, gs - 7);
+  rem -= 49;
+  if (score + 5 * rem <= floor_score)
+    return INT_MIN;
+
+  int tlen = gs - 14;
+  score += fitness_timing(q, c, 7, 6, DIR_U, tlen);
+  rem -= tlen;
+  if (score + 5 * rem <= floor_score)
+    return INT_MIN;
+
+  score += fitness_timing(q, c, 6, 7, DIR_V, tlen);
+  rem -= tlen;
+  if (score + 5 * rem <= floor_score)
+    return INT_MIN;
+
+  score += fitness_capstone(q, c, 0, 0);
   return score;
 }
 
@@ -1635,7 +2107,14 @@ void k_quirc_set_threshold_offset_for(struct k_quirc *q, int offset) {
 
 static void jiggle_perspective(struct k_quirc *q, int index) {
   struct quirc_grid *qr = &q->grids[index];
-  int best = fitness_all(q, index);
+  int ap_count, stride;
+  int max_score =
+      5 * fitness_total_cells(qr->grid_size, (qr->grid_size - 17) / 4,
+                              &ap_count, &stride);
+  int best = fitness_all(q, index, INT_MIN);
+  if (best >= max_score)
+    return;
+
   float adjustments[8];
 
   float step_factor = 0.42f / (float)qr->grid_size;
@@ -1652,10 +2131,12 @@ static void jiggle_perspective(struct k_quirc *q, int index) {
       if (new_val == old)
         continue; /* a zero coefficient: the same map again */
       qr->c[j] = new_val;
-      int test = fitness_all(q, index);
+      int test = fitness_all(q, index, best);
 
       if (test > best) {
         best = test;
+        if (best >= max_score)
+          return;
         i |= 1; /* stepping back up from here is the value just beaten */
       } else {
         qr->c[j] = old;
@@ -2072,14 +2553,32 @@ void k_quirc_identify(struct k_quirc *q, bool find_inverted) {
   q->dilation_white = 0;
 #endif
   pixels_setup(q);
-  threshold(q);
+
+  /* Threshold and scan even rows while each row is still hot in L1D cache.
+   * Candidates are drained once the full frame is binarized; if the fixed
+   * queue fills, remaining even rows fall back to finder_scan(). */
+  struct finder_cand cands[K_QUIRC_FINDER_CAND_MAX];
+  int cand_count = 0;
+  int overflow_y = -1;
+  threshold_and_scan_even(q, cands, K_QUIRC_FINDER_CAND_MAX, &cand_count,
+                          &overflow_y);
+
+  for (int i = 0; i < cand_count; i++) {
+    int pb[5] = {cands[i].pb[0], cands[i].pb[1], cands[i].pb[2], cands[i].pb[3],
+                 cands[i].pb[4]};
+    test_capstone(q, cands[i].x, cands[i].y, pb);
+  }
+  if (UNLIKELY(overflow_y >= 0)) {
+    for (int i = overflow_y; i < q->h; i += 2)
+      finder_scan(q, i);
+  }
 
   /* A finder shows on several rows, so every other row finds it at half the
-   * cost; the rows between are for when that came up short. */
-  for (int i = 0; i < q->h; i += 2)
-    finder_scan(q, i);
+   * cost; the rows between are for when that came up short.  Scan bottom-up so
+   * the rows most recently written by binarization hit L2 cache. */
   if (q->num_capstones < 3) {
-    for (int i = 1; i < q->h; i += 2)
+    int last_odd = (q->h - 1) - (((q->h - 1) & 1) == 0);
+    for (int i = last_odd; i >= 1; i -= 2)
       finder_scan(q, i);
   }
 
@@ -2104,8 +2603,12 @@ void k_quirc_identify(struct k_quirc *q, bool find_inverted) {
 
     invert_binarized(q);
 
-    for (int i = 0; i < q->h; i++)
+    for (int i = 0; i < q->h; i += 2)
       finder_scan(q, i);
+    if (q->num_capstones < 3) {
+      for (int i = 1; i < q->h; i += 2)
+        finder_scan(q, i);
+    }
 
     geometric_grouping(q);
   }
