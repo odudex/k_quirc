@@ -453,9 +453,7 @@ static inline int clamp_threshold(int t) {
 #ifdef K_QUIRC_PIE
 void k_quirc_binarize_pie(uint8_t *pixels, int blocks, const uint8_t *t,
                           int t_stride);
-#ifdef CONFIG_IDF_TARGET_ESP32P4
 void k_quirc_invert_pie(uint8_t *pixels, int blocks);
-#endif
 #define K_QUIRC_BINARIZE_ALIGN 15
 #else
 #define K_QUIRC_BINARIZE_ALIGN 3
@@ -1033,7 +1031,7 @@ static void invert_binarized(struct k_quirc *q) {
   size_t i = 0;
 
   if (sizeof(quirc_pixel_t) == 1) {
-#if defined(K_QUIRC_PIE) && defined(CONFIG_IDF_TARGET_ESP32P4)
+#ifdef K_QUIRC_PIE
     for (; i < n && ((uintptr_t)(p + i) & 15); i++)
       p[i] = p[i] ? QUIRC_PIXEL_WHITE : QUIRC_PIXEL_BLACK;
     if (n - i >= 16) {
