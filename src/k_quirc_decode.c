@@ -849,6 +849,8 @@ static k_quirc_error_t decode_eci(struct quirc_data *data,
 
 static k_quirc_error_t decode_payload(struct quirc_data *data,
                                       struct datastream *ds) {
+  bool eci_seen = false;
+
   while (bits_remaining(ds) >= 4) {
     k_quirc_error_t err = K_QUIRC_SUCCESS;
     int type = take_bits(ds, 4);
@@ -871,6 +873,11 @@ static k_quirc_error_t decode_payload(struct quirc_data *data,
       break;
 
     case 7:
+      /* A designator can only appear once, and only at the start of all
+       * data. */
+      if (eci_seen || data->data_type)
+        return K_QUIRC_ERROR_UNKNOWN_DATA_TYPE;
+      eci_seen = true;
       err = decode_eci(data, ds);
       break;
 

@@ -68,8 +68,9 @@ typedef enum {
   K_QUIRC_ERROR_INVALID_VERSION,
   K_QUIRC_ERROR_FORMAT_ECC,
   K_QUIRC_ERROR_DATA_ECC,
-  /* A segment this decoder does not read: Structured Append, FNC1, or a
-   * reserved mode indicator. */
+  /* A segment this decoder does not read: Structured Append, FNC1, a reserved
+   * mode indicator, or an ECI designator that is not the symbol's only one
+   * and ahead of all its data. */
   K_QUIRC_ERROR_UNKNOWN_DATA_TYPE,
   K_QUIRC_ERROR_DATA_OVERFLOW,
   K_QUIRC_ERROR_DATA_UNDERFLOW,
@@ -97,7 +98,8 @@ typedef struct {
   uint8_t payload[K_QUIRC_MAX_PAYLOAD];
   int payload_len;
   /* The ECI assignment number the symbol declares (26 is UTF-8), up to
-   * 999999; 0 when it declares none. */
+   * 999999; 0 when it declares none.  It holds for the whole payload: a
+   * symbol that declares a second one, or one after any data, is not read. */
   uint32_t eci;
 } k_quirc_data_t;
 

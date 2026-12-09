@@ -423,6 +423,87 @@ static void test_end_of_data(void) {
 }
 
 /*
+ * One designator, ahead of all data.
+ *
+ * k_quirc_data_t.eci is a single value, and a symbol may carry several
+ * designators, each for the segments after it.  Every one used to overwrite
+ * the last, so [ECI 3][bytes][ECI 26] came back as eci 26 over bytes the
+ * symbol declared in another character set.  A designator is read only where
+ * it holds for the whole payload, and a symbol with one anywhere else is not
+ * read at all.
+ */
+static void put_eci(bitbuf_t *b, unsigned eci) {
+  put_bits(b, MODE_ECI, 4);
+  put_bits(b, eci, 8); /* one codeword: 0..127 */
+}
+
+static void test_eci_single_leading(void) {
+  bitbuf_t b;
+  struct quirc_data data;
+
+  b = (bitbuf_t){{0}, 0};
+  put_eci(&b, 26);
+  put_byte(&b);
+  put_eci(&b, 26);
+  put_byte(&b);
+  check_unknown_mode("eci, byte, eci, byte", &b);
+
+  /* The last designator, over bytes declared under the first. */
+  b = (bitbuf_t){{0}, 0};
+  put_eci(&b, 3);
+  put_byte(&b);
+  put_eci(&b, 26);
+  put_bits(&b, MODE_BYTE, 4);
+  put_bits(&b, 0, 8); /* no bytes */
+  check_unknown_mode("eci 3, byte, eci 26, empty byte", &b);
+
+  b = (bitbuf_t){{0}, 0};
+  put_eci(&b, 3);
+  put_eci(&b, 26);
+  put_byte(&b);
+  check_unknown_mode("eci, eci, byte", &b);
+
+  b = (bitbuf_t){{0}, 0};
+  put_byte(&b);
+  put_eci(&b, 26);
+  put_byte(&b);
+  check_unknown_mode("byte, eci, byte", &b);
+
+  b = (bitbuf_t){{0}, 0};
+  put_numeric(&b);
+  put_eci(&b, 26);
+  put_byte(&b);
+  check_unknown_mode("numeric, eci, byte", &b);
+
+  /* 0 is an assignment number too: a first designator of 0 is still one. */
+  b = (bitbuf_t){{0}, 0};
+  put_eci(&b, 0);
+  put_eci(&b, 26);
+  put_byte(&b);
+  check_unknown_mode("eci 0, eci 26, byte", &b);
+
+  /* A leading designator holds for every segment after it. */
+  b = (bitbuf_t){{0}, 0};
+  put_eci(&b, 26);
+  put_byte(&b);
+  put_numeric(&b);
+  const k_quirc_error_t err = decode(&b, &data);
+  if (err != K_QUIRC_SUCCESS) {
+    fail("eci, byte, numeric", "err %d (%s), expected success", err,
+         k_quirc_strerror(err));
+    return;
+  }
+  if (data.eci != 26)
+    fail("eci, byte, numeric", "eci %u, expected 26", data.eci);
+  if (data.data_type != (MODE_BYTE | MODE_NUMERIC))
+    fail("eci, byte, numeric", "data_type %d, expected %d", data.data_type,
+         MODE_BYTE | MODE_NUMERIC);
+  if (data.payload_len != 2 || memcmp(data.payload, "A7", 2))
+    fail("eci, byte, numeric", "payload \"%s\", expected \"A7\"",
+         (const char *)data.payload);
+}
+
+/*
  * Numeric groups hold more than their digits can say: ten bits reach 1023 for
  * three digits, seven reach 127 for two, four reach 15 for one.  The excess
  * used to be dropped, 1000 reading as "000".
@@ -534,6 +615,7 @@ int main(void) {
   test_eci_excluded();
   test_eci_designators();
   test_end_of_data();
+  test_eci_single_leading();
   test_numeric_groups();
   test_longest_numeric();
 

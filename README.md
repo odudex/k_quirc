@@ -106,6 +106,7 @@ With it, a frame in which no dark-on-light code was located is searched a second
 - Up to 8 codes per frame, from up to 32 finder patterns and 252 labelled regions (`QUIRC_MAX_REGIONS`)
 - Flood-fill stack: 8,192 entries, 64 KB (`QUIRC_FLOOD_FILL_STACK`); a region too convoluted for it is skipped
 - Structured Append and FNC1 symbols are not read: decoding them returns `K_QUIRC_ERROR_UNKNOWN_DATA_TYPE`
+- An ECI designator is read only as the first segment of a symbol, where it holds for the whole payload; a symbol with a second one, or with one after any data, returns `K_QUIRC_ERROR_UNKNOWN_DATA_TYPE`
 
 ## License
 
