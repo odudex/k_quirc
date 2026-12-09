@@ -267,6 +267,89 @@ static void test_eci_excluded(void) {
 }
 
 /*
+ * An ECI designator is one, two or three codewords, and the leading bits of
+ * the first say which: 0bbbbbbb, 10bbbbbb bbbbbbbb, 110bbbbb bbbbbbbb bbbbbbbb.
+ * Those bits used to be left in the number, so ECI 26 written in two codewords
+ * read as 32794.  A first codeword of 111xxxxx opens no designator and was
+ * taken for a one-codeword value, and the three-codeword form went unchecked
+ * against the 999999 that assignment numbers stop at.
+ */
+static void check_eci(const char *what, const uint8_t *designator, int count,
+                      k_quirc_error_t want_err, uint32_t want_eci) {
+  bitbuf_t b = {{0}, 0};
+  struct quirc_data data;
+
+  put_bits(&b, MODE_ECI, 4);
+  for (int i = 0; i < count; i++)
+    put_bits(&b, designator[i], 8);
+  if (want_err == K_QUIRC_SUCCESS)
+    put_byte(&b); /* read only if the designator ended where it should */
+
+  const k_quirc_error_t err = decode(&b, &data);
+  if (err != want_err) {
+    fail(what, "err %d (%s), expected %d (%s)", err, k_quirc_strerror(err),
+         want_err, k_quirc_strerror(want_err));
+    return;
+  }
+  if (err != K_QUIRC_SUCCESS)
+    return;
+  if (data.eci != want_eci)
+    fail(what, "eci %u, expected %u", data.eci, want_eci);
+  if (data.payload_len != 1 || data.payload[0] != 'A')
+    fail(what, "payload_len %d, expected the byte after the designator",
+         data.payload_len);
+}
+
+static void test_eci_designators(void) {
+  static const struct {
+    const char *what;
+    uint8_t designator[3];
+    int count;
+    k_quirc_error_t err;
+    uint32_t eci;
+  } cases[] = {
+      {"eci 0", {0x00}, 1, K_QUIRC_SUCCESS, 0},
+      {"eci 26", {0x1a}, 1, K_QUIRC_SUCCESS, 26},
+      {"eci 127", {0x7f}, 1, K_QUIRC_SUCCESS, 127},
+      {"eci 26 in two codewords", {0x80, 0x1a}, 2, K_QUIRC_SUCCESS, 26},
+      {"eci 128", {0x80, 0x80}, 2, K_QUIRC_SUCCESS, 128},
+      {"eci 899", {0x83, 0x83}, 2, K_QUIRC_SUCCESS, 899},
+      {"eci 16383", {0xbf, 0xff}, 2, K_QUIRC_SUCCESS, 16383},
+      {"eci 128 in three codewords",
+       {0xc0, 0x00, 0x80},
+       3,
+       K_QUIRC_SUCCESS,
+       128},
+      {"eci 16384", {0xc0, 0x40, 0x00}, 3, K_QUIRC_SUCCESS, 16384},
+      {"eci 999999", {0xcf, 0x42, 0x3f}, 3, K_QUIRC_SUCCESS, 999999},
+      {"eci 1000000", {0xcf, 0x42, 0x40}, 3, K_QUIRC_ERROR_INVALID_SYMBOL, 0},
+      {"eci 2097151", {0xdf, 0xff, 0xff}, 3, K_QUIRC_ERROR_INVALID_SYMBOL, 0},
+      {"two codewords, one present",
+       {0x80},
+       1,
+       K_QUIRC_ERROR_DATA_UNDERFLOW,
+       0},
+      {"three codewords, two present",
+       {0xc0, 0x00},
+       2,
+       K_QUIRC_ERROR_DATA_UNDERFLOW,
+       0},
+  };
+  char what[64];
+
+  for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++)
+    check_eci(cases[i].what, cases[i].designator, cases[i].count, cases[i].err,
+              cases[i].eci);
+
+  for (unsigned first = 0xe0; first <= 0xff; first++) {
+    const uint8_t designator = (uint8_t)first;
+
+    snprintf(what, sizeof(what), "eci first codeword 0x%02x", first);
+    check_eci(what, &designator, 1, K_QUIRC_ERROR_INVALID_SYMBOL, 0);
+  }
+}
+
+/*
  * How a payload ends.
  *
  * Data that fills its symbol has no terminator, or the first bits of one, and
@@ -449,6 +532,7 @@ int main(void) {
   test_alpha_bounds();
   test_data_type_accumulates();
   test_eci_excluded();
+  test_eci_designators();
   test_end_of_data();
   test_numeric_groups();
   test_longest_numeric();
