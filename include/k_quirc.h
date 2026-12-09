@@ -75,8 +75,9 @@ typedef enum {
   K_QUIRC_ERROR_DATA_UNDERFLOW,
   K_QUIRC_ERROR_ALLOC_FAILED,
   /* An ECC-valid symbol whose decoded content is out of range for its
-   * declared mode (e.g. an alphanumeric value with no character mapping, or
-   * a numeric group above 999).
+   * declared mode (e.g. an alphanumeric value with no character mapping, a
+   * numeric group above 999, or an ECI designator that is reserved or above
+   * 999999).
    * Appended last so existing numeric values are unchanged. */
   K_QUIRC_ERROR_INVALID_SYMBOL,
 } k_quirc_error_t;
@@ -95,6 +96,8 @@ typedef struct {
   int data_type;
   uint8_t payload[K_QUIRC_MAX_PAYLOAD];
   int payload_len;
+  /* The ECI assignment number the symbol declares (26 is UTF-8), up to
+   * 999999; 0 when it declares none. */
   uint32_t eci;
 } k_quirc_data_t;
 

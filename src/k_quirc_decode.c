@@ -814,25 +814,36 @@ static k_quirc_error_t decode_kanji(struct quirc_data *data,
   return K_QUIRC_SUCCESS;
 }
 
+/* A designator is one, two or three codewords, and the leading bits of the
+ * first say which: 0bbbbbbb, 10bbbbbb bbbbbbbb, 110bbbbb bbbbbbbb bbbbbbbb.
+ * They are not part of the assignment number.  111xxxxx opens no designator,
+ * and the three-codeword form can say more than the 999999 numbers stop at. */
 static k_quirc_error_t decode_eci(struct quirc_data *data,
                                   struct datastream *ds) {
+  uint32_t eci;
+
   if (bits_remaining(ds) < 8)
     return K_QUIRC_ERROR_DATA_UNDERFLOW;
 
-  data->eci = take_bits(ds, 8);
+  eci = (uint32_t)take_bits(ds, 8);
 
-  if ((data->eci & 0xc0) == 0x80) {
+  if ((eci & 0xc0) == 0x80) {
     if (bits_remaining(ds) < 8)
       return K_QUIRC_ERROR_DATA_UNDERFLOW;
 
-    data->eci = (data->eci << 8) | take_bits(ds, 8);
-  } else if ((data->eci & 0xe0) == 0xc0) {
+    eci = ((eci & 0x3f) << 8) | (uint32_t)take_bits(ds, 8);
+  } else if ((eci & 0xe0) == 0xc0) {
     if (bits_remaining(ds) < 16)
       return K_QUIRC_ERROR_DATA_UNDERFLOW;
 
-    data->eci = (data->eci << 16) | take_bits(ds, 16);
+    eci = ((eci & 0x1f) << 16) | (uint32_t)take_bits(ds, 16);
+    if (eci > 999999)
+      return K_QUIRC_ERROR_INVALID_SYMBOL;
+  } else if (eci & 0x80) {
+    return K_QUIRC_ERROR_INVALID_SYMBOL;
   }
 
+  data->eci = eci;
   return K_QUIRC_SUCCESS;
 }
 
