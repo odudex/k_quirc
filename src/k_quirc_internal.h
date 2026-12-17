@@ -145,13 +145,10 @@ typedef struct {
  * measured and instability 3x, so GAIN is set well below the deadbeat value
  * of ~550 for margin rather than for the shortest settling time.
  *
- * OFFSET_MAX bounds the operating point; the +/-20 this used to allow was far
- * short of the +50 or more that defocused, overexposed captures need.
- * STEP_MAX rate-limits one frame's measurement.  STEP_MIN is a deadband:
- * thresholding is a step function of an integer gray level, so without one
- * the loop settles into a limit cycle rather than a value -- deterministically,
- * on a perfectly repeated frame.  Widening it from 3 to 10 removed 38 of 39
- * hunting runs on real captures and raised yield from 39% to 43%.
+ * OFFSET_MAX bounds the operating point to reach defocused/overexposed frames
+ * (often +50 or more). STEP_MAX rate-limits a single frame's update. STEP_MIN
+ * is a deadband: thresholding is a step function of integer gray levels, so
+ * without one the loop limit-cycles deterministically on repeated frames.
  */
 #ifndef K_QUIRC_THRESHOLD_OFFSET_MAX
 #define K_QUIRC_THRESHOLD_OFFSET_MAX 70

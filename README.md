@@ -18,7 +18,7 @@ A standalone QR code recognition and decoding library optimized for embedded sys
 - **Span-based flood fill** -- line-based fill with explicit stack avoids recursion; neighbor-row scans resume where they stopped instead of rescanning from the span edge
 - **Vectorized binarization** -- the interpolated threshold is held constant over 16-pixel cells, binarized branch-free four pixels per word, or sixteen per instruction by the PIE vector units of the ESP32-P4 and ESP32-S3
 - **Word-at-a-time pixel scanning** -- finder-pattern runs and flood-fill spans are scanned 4 bytes per step
-- **Incremental perspective mapping** -- grid fitting walks cell centres along lines by additions, one division per cell, and takes a cell's five samples as integer steps along the map's Jacobian; extraction carries the reciprocal along a row by a Newton-Raphson step and divides once per row
+- **Incremental perspective mapping** -- grid fitting walks cell centres along lines by additions with a Newton-Raphson reciprocal step (one division per line segment), taking a cell's five samples as integer steps along the map's Jacobian; extraction walks rows the same way (one division per row)
 - **ESP32 memory layout** -- large buffers in SPIRAM (cache-aligned), temporary buffers in internal RAM
 - **FreeRTOS integration** -- the task yields between the normal and the inverted pass (`K_QUIRC_YIELD`, overridable); a pass itself runs to completion
 
@@ -43,10 +43,8 @@ k_quirc_result_t results[4];
 int count = k_quirc_decode_grayscale(grayscale_buf, width, height,
                                      results, 4, false);
 for (int i = 0; i < count; i++) {
-    if (results[i].valid) {
-        printf("QR: %.*s\n", results[i].data.payload_len,
-               results[i].data.payload);
-    }
+    printf("QR: %.*s\n", results[i].data.payload_len,
+           results[i].data.payload);
 }
 ```
 
@@ -57,22 +55,25 @@ For repeated scanning (e.g. camera feed), reuse the decoder instance:
 ```c
 // Create once
 k_quirc_t *q = k_quirc_new();
-k_quirc_resize(q, width, height);
+if (!q || k_quirc_resize(q, width, height) < 0) {
+    k_quirc_destroy(q);
+    return;
+}
 
 // Per frame
 int w, h;
 uint8_t *buf = k_quirc_begin(q, &w, &h);
-// Fill buf with grayscale image data (w * h bytes)
-memcpy(buf, frame_data, w * h);
-k_quirc_end(q, false);  // true to also read inverted QR codes (needs K_QUIRC_INVERTED_RETRY)
+if (buf) {
+    memcpy(buf, frame_data, (size_t)w * (size_t)h);
+    k_quirc_end(q, false);  // true to also search inverted codes (needs K_QUIRC_INVERTED_RETRY)
 
-int count = k_quirc_count(q);
-for (int i = 0; i < count; i++) {
-    k_quirc_result_t result;
-    k_quirc_error_t err = k_quirc_decode(q, i, &result);
-    if (err == K_QUIRC_SUCCESS && result.valid) {
-        // result.data.payload, result.data.payload_len
-        // result.corners[0..3] for position
+    int count = k_quirc_count(q);
+    for (int i = 0; i < count; i++) {
+        k_quirc_result_t result;
+        if (k_quirc_decode(q, i, &result) == K_QUIRC_SUCCESS) {
+            // result.data.payload, result.data.payload_len
+            // result.corners[0..3] for position
+        }
     }
 }
 
@@ -82,21 +83,17 @@ k_quirc_destroy(q);
 
 ## Build options
 
-Feature flags are set as compile definitions in `CMakeLists.txt`:
+Feature flags are set as compile definitions in `CMakeLists.txt` or your project's build flags:
 
 | Flag | Default | Description |
 |------|---------|-------------|
 | `K_QUIRC_BILINEAR_THRESHOLD` | Enabled | Threshold follows the local white level, for uneven lighting |
 | `K_QUIRC_ADAPTIVE_THRESHOLD` | Enabled | Auto-adjust threshold offset from finder pattern proportions |
-| `K_QUIRC_INVERTED_RETRY` | Disabled | Read inverted (light-on-dark) codes: when a frame shows no code and the caller passed `find_inverted`, its negative is searched too |
-| `K_QUIRC_DEBUG` | Disabled | Debug visualization (thresholded buffer with grid overlays) |
-| `K_QUIRC_THRESHOLD_GRID` | `0` | Blocks per side the white level is measured over; `0` derives it from the image (one per 64 pixels), `1`-`8` fixes it for a project scanning at one resolution |
+| `K_QUIRC_INVERTED_RETRY` | Disabled | Enable `find_inverted` retry for light-on-dark codes (otherwise `find_inverted` is ignored) |
+| `K_QUIRC_DEBUG` | Disabled | Expose `k_quirc_get_debug_info()` (thresholded buffer, grids, capstones, offset) |
+| `K_QUIRC_THRESHOLD_GRID` | `0` | Blocks per side for the white-level mesh (`0` = derived at 1 per 64 px; `1`-`8` = fixed) |
 
-### Inverted codes
-
-Inverted codes are not read by default. The `find_inverted` argument of `k_quirc_end()` and `k_quirc_decode_grayscale()` only takes effect in a build that defines `K_QUIRC_INVERTED_RETRY`; without it the argument is accepted and ignored, and a light-on-dark code is simply not found.
-
-With it, a frame in which no dark-on-light code was located is searched a second time as its negative. The second search reuses the first one's binarization, so it needs no extra memory and no second thresholding, but it does repeat the finder scan: a scanner that passes `find_inverted` pays for that on every frame without a code in view. A frame is read as one polarity or the other, never both.
+With `K_QUIRC_INVERTED_RETRY` enabled and `find_inverted` set, frames with no dark-on-light code are searched a second time as their negative. The retry reuses the first pass's binarization (no extra memory or thresholding), but repeats the finder scan on every empty frame. A frame yields one polarity or the other, never both.
 
 ## Constraints
 
@@ -110,7 +107,7 @@ With it, a frame in which no dark-on-light code was located is searched a second
 
 ## License
 
-MIT -- see source file headers for full copyright notices.
+MIT -- see [LICENSE](LICENSE) for full copyright notices.
 
 **Original:** Daniel Beer (2010-2012)
 **OpenMV modifications:** Ibrahim Abdelkader, Kwabena W. Agyeman (2013-2021)

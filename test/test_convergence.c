@@ -1,6 +1,6 @@
 /*
  * Adaptive-threshold control loop convergence test.  See convergence/README.md
- * for the metrics and the recorded baseline.
+ * for the metrics.
  *
  * The controller is closed over a video stream: it measures frame N and
  * corrects frame N+1, which the decode-correctness suites cannot observe since

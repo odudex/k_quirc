@@ -37,6 +37,5 @@ target_compile_definitions(${COMPONENT_LIB} PUBLIC K_QUIRC_BILINEAR_THRESHOLD)
 # default, and without it that argument is ignored.
 # target_compile_definitions(${COMPONENT_LIB} PUBLIC K_QUIRC_INVERTED_RETRY)
 
-# Uncomment to enable QR debug visualization mode
-# This shows the thresholded pixel buffer with timing pattern overlays
+# Uncomment to expose k_quirc_get_debug_info() (thresholded pixels, grids, capstones, offset)
 # target_compile_definitions(${COMPONENT_LIB} PUBLIC K_QUIRC_DEBUG)

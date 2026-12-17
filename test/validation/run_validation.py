@@ -3,8 +3,7 @@
 
 Generates synthetic QR test images across a configurable matrix of versions,
 ECC levels, encoding modes, scales, and frame sizes, then runs the k_quirc
-desktop test harness and validates that every decoded payload matches the
-expected data byte-for-byte.
+desktop test harness and validates decoded payloads against expected data.
 
 Prerequisites:
     Python 3.8+, Pillow, qrencode (apt install qrencode)
@@ -712,7 +711,7 @@ def make_json_output(results, skipped, matrix_params):
 # ---------------------------------------------------------------------------
 
 def parse_range(s):
-    """Parse a version range like '1-25' or '5' into a list of ints."""
+    """Parse a version range like '1-27' or '5' into a list of ints."""
     s = s.strip()
     if '-' in s:
         parts = s.split('-', 1)
@@ -757,9 +756,9 @@ def main():
     parser.add_argument('--csv-path', default='validation-results.csv',
                         help='CSV output path (default: validation-results.csv)')
     parser.add_argument('--failures-dir', default=None,
-                        help='Directory for failure images (default: test/failures/)')
+                        help='Directory for failure images (default: test/validation/failures/)')
     parser.add_argument('--known-failures', default=None,
-                        help='Path to known failures file (default: test/known_failures.txt)')
+                        help='Path to known failures file (default: test/validation/known_failures.txt)')
     parser.add_argument('--k-quirc-dir', default=None,
                         help='k_quirc repo root (default: auto-detect)')
     args = parser.parse_args()
