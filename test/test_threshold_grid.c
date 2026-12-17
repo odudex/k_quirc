@@ -47,7 +47,18 @@ int main(void) {
     memset(q->pixels, INK, (size_t)SIZE * INK_ROWS);
     memset(q->pixels + (size_t)SIZE * INK_ROWS, GRAY, (size_t)SIZE * gray_rows);
 
-    binarize_by_white_level(q, THRESHOLD, WHITE >> THRESHOLD_BIN_SHIFT, 0);
+    int gx = threshold_grid(q->w);
+    int gy = threshold_grid(q->h);
+    int bw = (q->w + gx - 1) / gx;
+    int bh = (q->h + gy - 1) / gy;
+    uint8_t local_bin[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
+    uint8_t dark_bin[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
+
+    measure_white_level_blocks(q, gx, gy, bw, bh, local_bin, dark_bin, NULL,
+                               NULL);
+    binarize_from_block_levels(q, gx, gy, bw, bh, local_bin, dark_bin,
+                               THRESHOLD, WHITE >> THRESHOLD_BIN_SHIFT, 0, NULL,
+                               0, NULL, NULL);
 
     int ink = q->pixels[(size_t)SIZE * (INK_ROWS / 2) + SIZE / 2];
     int gray = q->pixels[(size_t)SIZE * (INK_ROWS + gray_rows / 2) + SIZE / 2];

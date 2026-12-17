@@ -192,9 +192,6 @@ ALPHANUMERIC_CHARS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ $%*+-./:'
 QUIET_ZONE_MODULES = 4
 MID_GRAY = 128
 
-# Harness output uses PAYLOAD_DISPLAY_LEN=40 bytes for payload preview
-PAYLOAD_DISPLAY_LEN = 40
-
 # k_quirc decoder buffer limit (K_QUIRC_MAX_PAYLOAD in k_quirc.h)
 # Payloads exceeding this cause "Data overflow" errors in the decoder.
 K_QUIRC_MAX_PAYLOAD = 3520
@@ -517,14 +514,13 @@ def parse_output(stdout):
 # ---------------------------------------------------------------------------
 
 def expected_hex(payload):
-    """Convert a payload to its expected hex string (first PAYLOAD_DISPLAY_LEN bytes)."""
+    """Convert the full payload to its expected lowercase hex string."""
     if isinstance(payload, bytes):
         data = payload
     else:
         data = payload.encode('ascii')
 
-    display = data[:PAYLOAD_DISPLAY_LEN]
-    return display.hex()
+    return data.hex()
 
 
 def validate_results(cases, parsed, known_failures=None):
@@ -557,7 +553,7 @@ def validate_results(cases, parsed, known_failures=None):
 
         decoded = harness['decoded']
         if decoded:
-            payload_valid = harness['hex_payload'].startswith(exp_hex)
+            payload_valid = harness['hex_payload'] == exp_hex
         else:
             payload_valid = False
 

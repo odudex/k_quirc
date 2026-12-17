@@ -14,14 +14,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_ONLY_PNG
-#define STBI_NO_LINEAR
-#define STBI_NO_HDR
-#include "stb_image.h"
-
 #include "k_quirc.h"
 #include "k_quirc_internal.h"
+#include "test_image.h"
 
 #define MAX_VECTORS 64
 #define FRAMES 40
@@ -30,59 +25,6 @@
 /* Convergence must not depend on where the loop happens to start. */
 static const int start_offsets[] = {-20, 0, 10, 20};
 #define NUM_STARTS ((int)(sizeof(start_offsets) / sizeof(start_offsets[0])))
-
-static uint8_t *load_pgm(const char *path, int *w, int *h) {
-  FILE *f = fopen(path, "rb");
-  if (!f)
-    return NULL;
-
-  char magic[3];
-  if (fscanf(f, "%2s", magic) != 1 || strcmp(magic, "P5") != 0) {
-    fclose(f);
-    return NULL;
-  }
-
-  int c;
-  while ((c = fgetc(f)) != EOF) {
-    if (c == '#') {
-      while ((c = fgetc(f)) != EOF && c != '\n')
-        ;
-    } else if (c > ' ') {
-      ungetc(c, f);
-      break;
-    }
-  }
-
-  int maxval;
-  if (fscanf(f, "%d %d %d", w, h, &maxval) != 3) {
-    fclose(f);
-    return NULL;
-  }
-  fgetc(f);
-
-  size_t n = (size_t)(*w) * (size_t)(*h);
-  uint8_t *data = malloc(n);
-  if (!data) {
-    fclose(f);
-    return NULL;
-  }
-  if (fread(data, 1, n, f) != n) {
-    free(data);
-    fclose(f);
-    return NULL;
-  }
-  fclose(f);
-  return data;
-}
-
-static uint8_t *load_image(const char *path, int *w, int *h) {
-  size_t len = strlen(path);
-  if (len > 4 && strcmp(path + len - 4, ".png") == 0) {
-    int channels;
-    return stbi_load(path, w, h, &channels, 1);
-  }
-  return load_pgm(path, w, h);
-}
 
 struct run_result {
   int lock;      /* first decoding frame, or -1 */
@@ -231,11 +173,6 @@ int main(int argc, char **argv) {
     return 2;
   }
 
-#ifndef K_QUIRC_ADAPTIVE_THRESHOLD
-  printf("K_QUIRC_ADAPTIVE_THRESHOLD is disabled: the offset is fixed and\n"
-         "this test only reports the static decode rate.\n\n");
-#endif
-
   printf("Control loop convergence: %d frames per run, %d start offsets ",
          FRAMES, NUM_STARTS);
   printf("(");
@@ -257,7 +194,7 @@ int main(int argc, char **argv) {
 
   for (int p = 0; p < num; p++) {
     int w, h;
-    uint8_t *image = load_image(paths[p], &w, &h);
+    uint8_t *image = test_load_image(paths[p], &w, &h);
     if (!image) {
       fprintf(stderr, "warning: cannot load '%s'\n", paths[p]);
       continue;
@@ -315,7 +252,7 @@ int main(int argc, char **argv) {
 
     if (all_locked)
       locked_vectors++;
-    free(image);
+    test_free_image(image);
   }
 
   double mean_yield = total_slots ? 100.0 * total_hits / total_slots : 0.0;

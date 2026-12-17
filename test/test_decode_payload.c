@@ -609,6 +609,108 @@ static void test_longest_numeric(void) {
          k_quirc_strerror(err));
 }
 
+/*
+ * Kanji decoding covers both Shift-JIS bands (0x8140..0x9FFC and
+ * 0xE040..0xEBBF), plus truncated/overflowing segment handling across all
+ * four data modes.
+ */
+static void test_kanji_and_truncation(void) {
+  static bitbuf_t b;
+  static struct quirc_data data;
+
+  /* Kanji endpoints:
+   *   d = 0x0000 -> 0x8140 (start of lower band)
+   *   d = 0x1E * 0xC0 + 0xBC = 0x173C -> 0x9FFC (end of lower band)
+   *   d = 0x1F * 0xC0 + 0x00 = 0x1740 -> 0xE040 (start of upper band)
+   *   d = 0x2A * 0xC0 + 0x7F = 0x1FFF -> 0xEBBF (end of upper band) */
+  static const struct {
+    unsigned d;
+    uint8_t hi;
+    uint8_t lo;
+  } kanji_cases[] = {
+      {0x0000, 0x81, 0x40},
+      {0x173c, 0x9f, 0xfc},
+      {0x1740, 0xe0, 0x40},
+      {0x1fff, 0xeb, 0xbf},
+  };
+  memset(&b, 0, sizeof(b));
+  put_bits(&b, MODE_KANJI, 4);
+  put_bits(&b, 4, 8);
+  for (size_t i = 0; i < sizeof(kanji_cases) / sizeof(kanji_cases[0]); i++)
+    put_bits(&b, kanji_cases[i].d, 13);
+
+  k_quirc_error_t err = decode(&b, &data);
+  if (err != K_QUIRC_SUCCESS || data.payload_len != 8 ||
+      data.data_type != MODE_KANJI) {
+    fail("kanji bands", "err %d (%s), len=%d, type=%d", err,
+         k_quirc_strerror(err), data.payload_len, data.data_type);
+  } else {
+    for (size_t i = 0; i < sizeof(kanji_cases) / sizeof(kanji_cases[0]); i++) {
+      if (data.payload[i * 2] != kanji_cases[i].hi ||
+          data.payload[i * 2 + 1] != kanji_cases[i].lo)
+        fail("kanji bands", "char %zu: got %02x%02x, want %02x%02x", i,
+             data.payload[i * 2], data.payload[i * 2 + 1], kanji_cases[i].hi,
+             kanji_cases[i].lo);
+    }
+  }
+
+  /* Truncated bitstreams (underflow) for every segment mode. */
+  memset(&b, 0, sizeof(b));
+  put_bits(&b, MODE_NUMERIC, 4);
+  put_bits(&b, 3, 10);
+  put_bits(&b, 0, 9); /* needs 10 bits */
+  if (decode(&b, &data) != K_QUIRC_ERROR_DATA_UNDERFLOW)
+    fail("numeric underflow", "expected DATA_UNDERFLOW");
+
+  memset(&b, 0, sizeof(b));
+  put_bits(&b, MODE_ALPHA, 4);
+  put_bits(&b, 2, 9);
+  put_bits(&b, 0, 10); /* needs 11 bits */
+  if (decode(&b, &data) != K_QUIRC_ERROR_DATA_UNDERFLOW)
+    fail("alpha pair underflow", "expected DATA_UNDERFLOW");
+
+  memset(&b, 0, sizeof(b));
+  put_bits(&b, MODE_ALPHA, 4);
+  put_bits(&b, 1, 9);
+  put_bits(&b, 0, 5); /* needs 6 bits */
+  if (decode(&b, &data) != K_QUIRC_ERROR_DATA_UNDERFLOW)
+    fail("alpha tail underflow", "expected DATA_UNDERFLOW");
+
+  memset(&b, 0, sizeof(b));
+  put_bits(&b, MODE_BYTE, 4);
+  put_bits(&b, 2, 8);
+  put_bits(&b, 'A', 8); /* missing second byte */
+  if (decode(&b, &data) != K_QUIRC_ERROR_DATA_UNDERFLOW)
+    fail("byte underflow", "expected DATA_UNDERFLOW");
+
+  memset(&b, 0, sizeof(b));
+  put_bits(&b, MODE_KANJI, 4);
+  put_bits(&b, 1, 8);
+  put_bits(&b, 0, 12); /* needs 13 bits */
+  if (decode(&b, &data) != K_QUIRC_ERROR_DATA_UNDERFLOW)
+    fail("kanji underflow", "expected DATA_UNDERFLOW");
+
+  /* Buffer overflow checks across alpha, byte, and kanji modes (v27 wide
+   * count fields). */
+  memset(&b, 0, sizeof(b));
+  put_bits(&b, MODE_ALPHA, 4);
+  put_bits(&b, K_QUIRC_MAX_PAYLOAD, 13);
+  if (decode_as(&b, &data, LONGEST_VERSION) != K_QUIRC_ERROR_DATA_OVERFLOW)
+    fail("alpha overflow", "expected DATA_OVERFLOW");
+
+  memset(&b, 0, sizeof(b));
+  put_bits(&b, MODE_BYTE, 4);
+  put_bits(&b, K_QUIRC_MAX_PAYLOAD, 16);
+  if (decode_as(&b, &data, LONGEST_VERSION) != K_QUIRC_ERROR_DATA_OVERFLOW)
+    fail("byte overflow", "expected DATA_OVERFLOW");
+
+  memset(&b, 0, sizeof(b));
+  put_bits(&b, MODE_KANJI, 4);
+  put_bits(&b, K_QUIRC_MAX_PAYLOAD / 2, 12);
+  if (decode_as(&b, &data, LONGEST_VERSION) != K_QUIRC_ERROR_DATA_OVERFLOW)
+    fail("kanji overflow", "expected DATA_OVERFLOW");
+}
+
 int main(void) {
   test_alpha_bounds();
   test_data_type_accumulates();
@@ -618,6 +720,7 @@ int main(void) {
   test_eci_single_leading();
   test_numeric_groups();
   test_longest_numeric();
+  test_kanji_and_truncation();
 
   if (failures) {
     fprintf(stderr, "decode payload: %d failure(s)\n", failures);

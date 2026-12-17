@@ -4,14 +4,9 @@
 #include <string.h>
 #include <time.h>
 
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_ONLY_PNG
-#define STBI_NO_LINEAR
-#define STBI_NO_HDR
-#include "stb_image.h"
-
 #include "k_quirc.h"
 #include "k_quirc_internal.h"
+#include "test_image.h"
 
 /* Import perspective_unmap for diagnostics */
 static void diag_perspective_unmap(const float *c, const struct quirc_point *in,
@@ -55,62 +50,7 @@ static void dump_grouping_diag(const struct k_quirc *q) {
   }
 }
 
-#define MAX_RESULTS 4
 #define PAYLOAD_DISPLAY_LEN 40
-
-static uint8_t *load_pgm(const char *path, int *w, int *h) {
-  FILE *f = fopen(path, "rb");
-  if (!f)
-    return NULL;
-
-  char magic[3];
-  if (fscanf(f, "%2s", magic) != 1 || strcmp(magic, "P5") != 0) {
-    fclose(f);
-    return NULL;
-  }
-
-  /* Skip whitespace and comment lines */
-  int c;
-  while ((c = fgetc(f)) != EOF) {
-    if (c == '#') {
-      while ((c = fgetc(f)) != EOF && c != '\n')
-        ;
-    } else if (c > ' ') {
-      ungetc(c, f);
-      break;
-    }
-  }
-
-  int width, height, maxval;
-  if (fscanf(f, "%d %d", &width, &height) != 2) {
-    fclose(f);
-    return NULL;
-  }
-  if (fscanf(f, "%d", &maxval) != 1 || maxval > 255) {
-    fclose(f);
-    return NULL;
-  }
-  /* Consume the single whitespace byte after maxval */
-  fgetc(f);
-
-  size_t size = (size_t)width * height;
-  uint8_t *pixels = malloc(size);
-  if (!pixels) {
-    fclose(f);
-    return NULL;
-  }
-
-  if (fread(pixels, 1, size, f) != size) {
-    free(pixels);
-    fclose(f);
-    return NULL;
-  }
-
-  fclose(f);
-  *w = width;
-  *h = height;
-  return pixels;
-}
 
 static double elapsed_ms(struct timespec *t0, struct timespec *t1) {
   double sec = (double)(t1->tv_sec - t0->tv_sec);
@@ -128,20 +68,6 @@ static int ends_with(const char *s, const char *suffix) {
   if (slen < suflen)
     return 0;
   return strcmp(s + slen - suflen, suffix) == 0;
-}
-
-static uint8_t *load_png(const char *path, int *w, int *h) {
-  int channels;
-  uint8_t *pixels = stbi_load(path, w, h, &channels, 1); /* force grayscale */
-  return pixels;
-}
-
-static uint8_t *load_image(const char *path, int *w, int *h) {
-  if (ends_with(path, ".pgm"))
-    return load_pgm(path, w, h);
-  if (ends_with(path, ".png"))
-    return load_png(path, w, h);
-  return NULL;
 }
 
 /* Try to decode a sample with a given threshold offset.
@@ -225,7 +151,7 @@ int main(int argc, char **argv) {
     snprintf(path, sizeof(path), "%s/%s", samples_dir, filenames[i]);
 
     int w, h;
-    uint8_t *pixels = load_image(path, &w, &h);
+    uint8_t *pixels = test_load_image(path, &w, &h);
     if (!pixels) {
       printf("%-28s  %-7s  %8s  %-6s %-6s  %-18s  %s\n", filenames[i], "ERR",
              "-", "-", "-", "load failed", "");
@@ -236,7 +162,7 @@ int main(int argc, char **argv) {
     if (k_quirc_resize(q, w, h) < 0) {
       printf("%-28s  %-7s  %8s  %-6s %-6s  %-18s  %s\n", filenames[i], "ERR",
              "-", "-", "-", "resize failed", "");
-      free(pixels);
+      test_free_image(pixels);
       free(filenames[i]);
       continue;
     }
@@ -268,14 +194,11 @@ int main(int argc, char **argv) {
       decoded_count++;
       int len = result.data.payload_len;
       if (hex_output) {
-        int display_len = len > PAYLOAD_DISPLAY_LEN ? PAYLOAD_DISPLAY_LEN : len;
-        char hex_buf[PAYLOAD_DISPLAY_LEN * 2 + 4];
-        for (int j = 0; j < display_len; j++)
+        static char hex_buf[K_QUIRC_MAX_PAYLOAD * 2 + 1];
+        int hex_len = len < K_QUIRC_MAX_PAYLOAD ? len : K_QUIRC_MAX_PAYLOAD;
+        for (int j = 0; j < hex_len; j++)
           sprintf(hex_buf + j * 2, "%02x", result.data.payload[j]);
-        if (len > PAYLOAD_DISPLAY_LEN)
-          strcpy(hex_buf + display_len * 2, "...");
-        else
-          hex_buf[display_len * 2] = '\0';
+        hex_buf[hex_len * 2] = '\0';
         printf("%-28s  %-7s  %8.2f  %-6s %-6s  %-18s  %s\n", filenames[i],
                "YES", ms, caps_str, grids_str, "", hex_buf);
       } else {
@@ -346,7 +269,7 @@ int main(int argc, char **argv) {
         printf("    --> Would decode at offset(s): %s\n", sweep_buf);
     }
 
-    free(pixels);
+    test_free_image(pixels);
     free(filenames[i]);
   }
 

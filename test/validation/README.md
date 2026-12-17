@@ -9,7 +9,7 @@ Automated synthetic regression suite for `k_quirc`. Generates clean QR test imag
 3. **Rendering modes**:
    - **Fixed PPM** (`--ppm`): tests explicit pixels-per-module scales across versions that fit the frame.
    - **Fill percentage** (`--fill`): computes PPM so the QR occupies a target fraction of the frame (e.g., 90%), exercising per-version scale points between the fixed PPM values.
-4. **Verification**: `k_quirc_test` is run with `K_QUIRC_HEX_OUTPUT=1` and prints up to 40 hex-encoded payload bytes (`PAYLOAD_DISPLAY_LEN`). The script compares each decoded hex prefix against the expected payload.
+4. **Verification**: `k_quirc_test` is run with `K_QUIRC_HEX_OUTPUT=1` and prints the full hex-encoded payload. The script compares the full decoded payload byte-for-byte against the expected payload.
 
 ## Known Failures
 

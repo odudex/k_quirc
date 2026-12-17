@@ -923,25 +923,6 @@ static void binarize_from_block_levels(struct k_quirc *q, int gx, int gy,
   }
 }
 
-/* Binarize against `t`, the threshold where the white level is bin `white`,
- * scaled by the white level found around each pixel; `offset` is added after.
- * Thin entry point over the shipped white-level mesh for test_threshold_grid.c.
- */
-HOT_FUNC __attribute__((unused)) static void
-binarize_by_white_level(struct k_quirc *q, int t, int white, int offset) {
-  int gx = threshold_grid(q->w);
-  int gy = threshold_grid(q->h);
-  int bw = (q->w + gx - 1) / gx;
-  int bh = (q->h + gy - 1) / gy;
-  uint8_t local_bin[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
-  uint8_t dark_bin[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
-
-  measure_white_level_blocks(q, gx, gy, bw, bh, local_bin, dark_bin, NULL,
-                             NULL);
-  binarize_from_block_levels(q, gx, gy, bw, bh, local_bin, dark_bin, t, white,
-                             offset, NULL, 0, NULL, NULL);
-}
-
 /* Single-pass combined Otsu center histogram + white-level block histograms,
  * followed by row binarization fused with even-row finder scanning. */
 HOT_FUNC

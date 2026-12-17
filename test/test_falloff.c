@@ -16,13 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_ONLY_PNG
-#define STBI_NO_LINEAR
-#define STBI_NO_HDR
-#include "stb_image.h"
-
 #include "k_quirc.h"
+#include "test_image.h"
 
 #ifndef FALLOFF_VECTORS_DIR
 #define FALLOFF_VECTORS_DIR "convergence/vectors"
@@ -94,14 +89,14 @@ int main(int argc, char **argv) {
          FAR_CORNER_LIGHT, FRAMES);
   for (int v = 0; v < NUM_VECTORS; v++) {
     char path[1024];
-    int w, h, channels;
+    int w, h;
 
     snprintf(path, sizeof(path), "%s/%s", dir, vectors[v]);
-    uint8_t *src = stbi_load(path, &w, &h, &channels, 1);
+    uint8_t *src = test_load_png(path, &w, &h);
     uint8_t *frame = src ? malloc((size_t)w * (size_t)h) : NULL;
     if (!frame) {
       fprintf(stderr, "error: cannot load '%s'\n", path);
-      stbi_image_free(src);
+      test_free_image(src);
       return 1;
     }
 
@@ -117,7 +112,7 @@ int main(int argc, char **argv) {
       }
     }
     free(frame);
-    stbi_image_free(src);
+    test_free_image(src);
   }
 
   if (failures) {

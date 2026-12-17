@@ -21,12 +21,16 @@ All self-contained tests are registered with CTest (see each `.c` file header fo
 |--------|----------|
 | `k_quirc_api_test` | Null/invalid API inputs, bounds checks, and degenerate perspective fits |
 | `k_quirc_version_db_test` | Version 1-27 table invariants against an independent ISO/IEC 18004 oracle |
-| `k_quirc_decode_payload_test` | Hand-built bitstreams: alphanumeric/numeric bounds, mixed-mode `data_type` bitmask, ECI designator decoding/placement, unsupported mode indicators, max-length numeric payload |
+| `k_quirc_decode_payload_test` | Hand-built bitstreams: alphanumeric/numeric bounds, mixed-mode `data_type` bitmask, ECI designator decoding/placement, Kanji Shift-JIS bands, underflow/overflow, unsupported mode indicators, max-length numeric payload |
+| `k_quirc_ecc_test` | BCH(15,5) format ECC (0–3 bit correction, radius >= 4 rejection, backup copy fallback) and GF(256) Reed-Solomon single- and multi-block error correction |
 | `k_quirc_alignment_search_test` | Alignment-pattern search bounds on out-of-frame estimates and stack-overflowed regions |
 | `k_quirc_threshold_grid_test` | One-block white-level mesh (`K_QUIRC_THRESHOLD_GRID=1`) histogram overflow on 1024x1024 frames |
+| `k_quirc_flood_fill_test` | Flood-fill span stack exhaustion (`QUIRC_FLOOD_FILL_STACK=16`) and region-cap resilience |
 | `k_quirc_bimodal_test` | Strictly two-level (`{51, light}`) images across `light` levels to verify Otsu plateau midpoint |
 | `k_quirc_falloff_test` | Corner-vignetted frames (down to 25% light at the frame corner) over multiple frames |
 | `k_quirc_convergence_test` | Adaptive-threshold loop lock, yield, and hunting over degraded frames (see [convergence/README.md](convergence/README.md)) |
+| `k_quirc_multi_qr_test` | Multiple QR codes per frame, up to eight on a tightly packed sheet, out-of-range index checks, and `k_quirc_decode_grayscale()` `max_results` capping |
+| `k_quirc_build_configs_test` | Global Otsu fallback (`K_QUIRC_BILINEAR_THRESHOLD` off), `K_QUIRC_ADAPTIVE_THRESHOLD` off, ignored `find_inverted`, and `K_QUIRC_DEBUG` |
 | `k_quirc_resize_254_test`, `k_quirc_resize_1024_test` | Capacity reuse, failure atomicity, ROI transitions, and buffer scrubbing for 8-bit shared and 16-bit separate label buffers |
 | `k_quirc_inverted_254_test`, `k_quirc_inverted_1024_test` | `K_QUIRC_INVERTED_RETRY` pass on `inverted/vectors/` for both label widths (regenerate committed vectors with `inverted/gen_vectors.py`, requires `qrencode`, Pillow, numpy) |
 
@@ -52,7 +56,7 @@ sample_02.pgm                 NO          3.87  3      1       Format data ECC f
 | `Caps` | Finder patterns (capstones) detected |
 | `Grids` | QR grids formed from capstone grouping |
 | `Error` | `no finder patterns`, `no grid formed`, or `k_quirc_strerror()` |
-| `Payload` | First 40 bytes of decoded data (or hex when `K_QUIRC_HEX_OUTPUT` is set) |
+| `Payload` | First 40 bytes of decoded data (or full hex payload when `K_QUIRC_HEX_OUTPUT` is set) |
 
 On decode failure, `k_quirc_test` dumps capstone grouping geometry (if 3+ capstones formed no grid) and sweeps threshold offsets from `-20` to `+20` in steps of 5 to report any offsets that succeed.
 
