@@ -56,57 +56,20 @@ jobs:
           cmake -B build_ci
           cmake --build build_ci
 
-      - name: Run version database invariant test
-        run: test/build_ci/k_quirc_version_db_test
+      - name: Run desktop tests
+        run: ctest --test-dir test/build_ci --output-on-failure
 
-      - name: Run payload decoder test
-        run: test/build_ci/k_quirc_decode_payload_test
-
-      - name: Run API contract test
-        run: test/build_ci/k_quirc_api_test
-
-      - name: Run two-level image test
-        run: test/build_ci/k_quirc_bimodal_test
-
-      - name: Run uneven light test
-        run: test/build_ci/k_quirc_falloff_test
-
-      - name: Run threshold convergence test
-        run: test/build_ci/k_quirc_convergence_test
-
-      - name: Run alignment search bound test
-        run: test/build_ci/k_quirc_alignment_search_test
-
-      - name: Run one-block threshold grid test
-        run: test/build_ci/k_quirc_threshold_grid_test
-
-      - name: Run inverted code test
-        run: |
-          test/build_ci/k_quirc_inverted_254_test
-          test/build_ci/k_quirc_inverted_1024_test
-
-      # The two defects this guards against were invisible to the validation
-      # matrix - one was an out-of-bounds read into adjacent .rodata, the other
-      # a left-shift of a negative value. Neither changes the pass/fail of a
-      # well-formed symbol, so only a sanitizer sees them.
+      # Catch memory errors and UB (e.g. out-of-bounds reads, signed shifts,
+      # float-to-int overflow on degenerate perspective fits) that can pass
+      # functional checks undetected.
       - name: Build sanitized harness
         run: |
           cd test
           cmake -B build_asan -DK_QUIRC_SANITIZE=ON
           cmake --build build_asan
 
-      - name: Run tests under ASan/UBSan
-        run: |
-          test/build_asan/k_quirc_version_db_test
-          test/build_asan/k_quirc_decode_payload_test
-          test/build_asan/k_quirc_api_test
-          test/build_asan/k_quirc_bimodal_test
-          test/build_asan/k_quirc_falloff_test
-          test/build_asan/k_quirc_convergence_test
-          test/build_asan/k_quirc_alignment_search_test
-          test/build_asan/k_quirc_threshold_grid_test
-          test/build_asan/k_quirc_inverted_254_test
-          test/build_asan/k_quirc_inverted_1024_test
+      - name: Run desktop tests under ASan/UBSan
+        run: ctest --test-dir test/build_asan --output-on-failure
 
       # Sanitized sweep over real images. Deliberately a narrow slice of the
       # matrix below - the point is to put the identify/decode path under the
