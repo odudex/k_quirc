@@ -32,7 +32,7 @@ from degrade import degrade
 
 QUIET_ZONE_MODULES = 4
 ECC = 'M'
-FRAME_SIZE = 480   # the resolution Krux actually captures at
+FRAME_SIZE = 480   # typical embedded camera capture resolution
 
 # Per-vector scene and distortion:
 #   surround    gray level of the scene around the code's dark quiet zone: a

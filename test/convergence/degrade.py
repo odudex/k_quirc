@@ -2,12 +2,13 @@
 """Physically-ordered camera degradation for synthetic QR test vectors.
 
 Pipeline order mirrors a real capture:
-    scene -> optics (defocus / motion blur) -> illumination -> sensor
-             (exposure gain, clipping) -> noise -> quantisation
+    scene -> linearize -> ink spread -> perspective -> defocus -> motion blur
+          -> illumination -> exposure gain -> highlight clip -> gamma encode
+          -> flare/range -> sensor noise
 
 Blur is specified in PIXELS, not modules: real defocus is fixed by the optics,
 so its effect on a QR grows as pixels-per-module shrinks.  That coupling is
-what the current all-sharp corpus completely lacks.
+what a corpus of sharp synthetic images completely lacks.
 """
 import numpy as np
 from PIL import Image

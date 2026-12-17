@@ -6,13 +6,13 @@ set(K_QUIRC_SRC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../src)
 set(K_QUIRC_INC_DIR ${CMAKE_CURRENT_SOURCE_DIR}/../include)
 set(SAMPLES_DIR ${CMAKE_CURRENT_SOURCE_DIR}/pgm_samples)
 
-# Sanitized build of the whole harness.  Configure a second build directory
-# with -DK_QUIRC_SANITIZE=ON rather than switching this one: the validation
-# suite runs the plain binary, which is an order of magnitude faster.
-# Must precede the add_executable() calls to apply to them.
 # Ignoring a K_QUIRC_WARN_UNUSED_RESULT return is a build error, not a warning.
+# Must precede the add_executable() calls to apply to them.
 add_compile_options(-Werror=unused-result)
 
+# Sanitized build of the whole harness. Configure a second build directory
+# with -DK_QUIRC_SANITIZE=ON rather than switching this one: the validation
+# suite runs the plain binary, which is an order of magnitude faster.
 # float-cast-overflow is named on its own: GCC leaves it out of "undefined",
 # and it is the check that catches a degenerate perspective fit being
 # converted to pixel coordinates.

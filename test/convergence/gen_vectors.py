@@ -9,15 +9,16 @@ changes.  Requires qrencode, Pillow and numpy.
 Each vector is a QR rendered with qrencode, composited onto a gray frame, then
 passed through the camera degradation model in degrade.py.  The degradation
 parameters are calibrated so the vectors reproduce the capstone-area signature
-measured on real Krux camera captures:
+measured on real camera captures:
 
     outer ring / white ring / centre stone area fractions
         ideal (undistorted)     0.490 / 0.327 / 0.184
         real camera captures    0.379 / 0.445 / 0.177
-        sigma 1.5-2.0, +0.5 EV  0.393 / 0.428 / 0.179
+        defocused + tilted      0.358 / 0.456 / 0.179
+        heavy ink               0.618 / 0.133 / 0.250
 
 Sharp vectors are useless for this test: they decode at every threshold offset
-from -60 to +90, so they cannot observe the control loop at all.  Defocus is
+the loop can reach, -70 to +70, so they cannot observe it at all.  Defocus is
 what makes the threshold offset matter.
 """
 import os
@@ -37,7 +38,7 @@ from degrade import degrade
 QUIET_ZONE_MODULES = 4
 MID_GRAY = 128
 ECC = 'M'
-FRAME_SIZE = 480   # the resolution Krux actually captures at
+FRAME_SIZE = 480   # typical embedded camera capture resolution
 
 # Per-vector distortion:
 #   sigma       optical defocus, in PIXELS (fixed by the lens, so its effect

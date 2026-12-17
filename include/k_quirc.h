@@ -1,6 +1,6 @@
 /*
  * K-Quirc - Standalone QR Code Recognition Library
- * Adapted from OpenMV's quirc implementation for single-core ESP32 use
+ * Adapted from OpenMV's quirc implementation for embedded systems
  *
  * Original Copyright (C) 2010-2012 Daniel Beer <dlbeer@gmail.com>
  * OpenMV modifications Copyright (c) 2013-2021 Ibrahim Abdelkader
@@ -78,8 +78,7 @@ typedef enum {
   /* An ECC-valid symbol whose decoded content is out of range for its
    * declared mode (e.g. an alphanumeric value with no character mapping, a
    * numeric group above 999, or an ECI designator that is reserved or above
-   * 999999).
-   * Appended last so existing numeric values are unchanged. */
+   * 999999). */
   K_QUIRC_ERROR_INVALID_SYMBOL,
 } k_quirc_error_t;
 
@@ -143,12 +142,12 @@ void k_quirc_destroy(k_quirc_t *q);
 K_QUIRC_WARN_UNUSED_RESULT int k_quirc_resize(k_quirc_t *q, int w, int h);
 
 /**
- * Begin decoding - get pointer to grayscale image buffer.
- * Fill this buffer with grayscale image data before calling k_quirc_end().
+ * Begin a new frame - discard prior detections and return the grayscale image
+ * buffer. Fill it with width * height bytes before calling k_quirc_end().
  * @param q Decoder instance
- * @param w Optional pointer to receive width
- * @param h Optional pointer to receive height
- * @return Pointer to grayscale buffer
+ * @param w Optional pointer to receive width (0 on failure)
+ * @param h Optional pointer to receive height (0 on failure)
+ * @return Pointer to grayscale buffer, or NULL if q is NULL or not resized
  */
 K_QUIRC_WARN_UNUSED_RESULT uint8_t *k_quirc_begin(k_quirc_t *q, int *w, int *h);
 
@@ -173,7 +172,10 @@ void k_quirc_end(k_quirc_t *q, bool find_inverted);
 K_QUIRC_WARN_UNUSED_RESULT int k_quirc_count(const k_quirc_t *q);
 
 /**
- * Decode a specific QR code and get its data.
+ * Decode a specific QR code and populate result.
+ * On valid index, result->corners is filled even if decoding fails (with
+ * result->valid left false). On success, result->data.payload is NUL-terminated
+ * and result->valid is true.
  * @param q Decoder instance
  * @param index QR code index (0 to k_quirc_count()-1)
  * @param result Pointer to result structure to fill
@@ -190,8 +192,8 @@ k_quirc_decode(k_quirc_t *q, int index, k_quirc_result_t *result);
 K_QUIRC_WARN_UNUSED_RESULT const char *k_quirc_strerror(k_quirc_error_t err);
 
 /**
- * Convenience function: Decode QR codes from grayscale image.
- * This combines resize, begin, end, and decode into a single call.
+ * Convenience function: decode QR codes from a grayscale image in one call.
+ * All populated entries results[0..count-1] have valid == true.
  *
  * @param grayscale_data Grayscale image data (8-bit per pixel)
  * @param width Image width
@@ -200,7 +202,7 @@ K_QUIRC_WARN_UNUSED_RESULT const char *k_quirc_strerror(k_quirc_error_t err);
  * @param max_results Maximum number of results to return
  * @param find_inverted If true, also try inverted QR codes; ignored unless
  * the library was built with K_QUIRC_INVERTED_RETRY (see k_quirc_end())
- * @return Number of QR codes successfully decoded
+ * @return Number of decoded QR codes (0 on none found, invalid args, or OOM)
  */
 K_QUIRC_WARN_UNUSED_RESULT int
 k_quirc_decode_grayscale(const uint8_t *grayscale_data, int width, int height,
@@ -237,6 +239,11 @@ typedef struct {
   int threshold_offset;
 } k_quirc_debug_info_t;
 
+/**
+ * Return debug state from the last frame (thresholded pixels, grids,
+ * capstones, and threshold offset). Returns a pointer to static storage
+ * overwritten by subsequent calls, or NULL if q is NULL.
+ */
 const k_quirc_debug_info_t *k_quirc_get_debug_info(const k_quirc_t *q);
 
 #endif /* K_QUIRC_DEBUG */

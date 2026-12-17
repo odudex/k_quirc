@@ -1,23 +1,8 @@
 # Known decode failures at boundary conditions
 #
-# Each line is a filename base pattern (without _rN.png iteration suffix).
-# Any test case whose filename matches "pattern_r*.png" is treated as a
-# known failure: it won't cause CI to exit non-zero, but if it starts
-# passing, it will be flagged as a notable improvement.
+# Each non-comment line is a filename base pattern (without _rN.png suffix).
+# Matching cases are reported as expected failures instead of regressions, and
+# flagged as newly passing once all iterations succeed.
 #
 # Format: v{VV}_{ECC}_{MODE}_{render}_{FRAME}x{FRAME}
 #   render = ppm{PP} | fill{FF}
-
-# (v1 at PPM=3 cases were fixed by the DATA_ECC grid-nudge decode retry
-# and removed from this list.)
-
-# (The 18 v25/Q entries previously listed here were NOT an optics limit -
-# the version DB had .ns=3 instead of .ns=7 for v25 ECC-Q, so every v25/Q
-# symbol de-interleaved at the wrong stride and failed data ECC at every
-# scale. Fixed in k_quirc_version.c; all 36 generated v25/Q cases now pass.
-# test/test_version_db.c guards the table against this class of bug.)
-
-# (The v25-v27 entries at 90% fill in a 640x640 frame were not an optics limit
-# either: false finder candidates in the dense data used up the region labels
-# before the scan reached the bottom-left finder. Fixed by cross-checking
-# candidates vertically before any flood fill.)
