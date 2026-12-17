@@ -600,8 +600,10 @@ static k_quirc_error_t codestream_ecc(struct quirc_data *data,
     const int num_ec = ecc->bs - ecc->dw;
     k_quirc_error_t err;
 
-    for (int j = 0; j < ecc->dw; j++)
+    for (int j = 0; j < sb_ecc->dw; j++)
       dst[j] = ds->raw[j * bc + i];
+    if (i >= sb_ecc->ns)
+      dst[sb_ecc->dw] = ds->raw[sb_ecc->dw * bc + i - sb_ecc->ns];
     for (int j = 0; j < num_ec; j++)
       dst[ecc->dw + j] = ds->raw[ecc_offset + j * bc + i];
 
