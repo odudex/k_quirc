@@ -4,12 +4,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_ONLY_PNG
-#define STBI_NO_LINEAR
-#define STBI_NO_HDR
 #include "k_quirc_internal.h"
-#include "stb_image.h"
+#include "test_image.h"
 
 #define CHECK(condition)                                                       \
   do {                                                                         \
@@ -166,8 +162,8 @@ static void decode_frame(k_quirc_t *q, const uint8_t *src, int sw, int sh,
 }
 
 static void test_decode_transitions(void) {
-  int sw, sh, channels;
-  uint8_t *src = stbi_load(RESIZE_VECTOR, &sw, &sh, &channels, 1);
+  int sw, sh;
+  uint8_t *src = test_load_png(RESIZE_VECTOR, &sw, &sh);
   CHECK(src && sw <= 600 && sh <= 600);
   k_quirc_t *q = k_quirc_new();
   CHECK(q && k_quirc_resize(q, 600, 600) == 0);
@@ -185,7 +181,7 @@ static void test_decode_transitions(void) {
     k_quirc_destroy(baseline);
   }
   k_quirc_destroy(q);
-  stbi_image_free(src);
+  test_free_image(src);
 }
 
 /* A grid belongs to the frame it was fitted in.  Resizing used to leave the
@@ -193,8 +189,8 @@ static void test_decode_transitions(void) {
  * another shape - or, where the buffer had grown, out of memory nothing had
  * written yet. */
 static void test_resize_discards_detections(void) {
-  int sw, sh, channels;
-  uint8_t *src = stbi_load(RESIZE_VECTOR, &sw, &sh, &channels, 1);
+  int sw, sh;
+  uint8_t *src = test_load_png(RESIZE_VECTOR, &sw, &sh);
   CHECK(src && sw <= 600 && sh <= 600);
   k_quirc_t *q = k_quirc_new();
   CHECK(q);
@@ -215,7 +211,7 @@ static void test_resize_discards_detections(void) {
     CHECK(!result.valid);
   }
   k_quirc_destroy(q);
-  stbi_image_free(src);
+  test_free_image(src);
 }
 
 int main(void) {

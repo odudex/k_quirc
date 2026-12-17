@@ -18,13 +18,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_ONLY_PNG
-#define STBI_NO_LINEAR
-#define STBI_NO_HDR
-#include "stb_image.h"
-
 #include "k_quirc.h"
+#include "test_image.h"
 
 #ifndef BIMODAL_VECTOR
 #define BIMODAL_VECTOR "vectors/cv_v06_ppm08_sig000_ev00_ink00_gr00_tilt00.png"
@@ -80,8 +75,8 @@ static int decodes(const uint8_t *image, int w, int h) {
 int main(int argc, char **argv) {
   const char *path = (argc > 1) ? argv[1] : BIMODAL_VECTOR;
 
-  int w, h, channels;
-  uint8_t *src = stbi_load(path, &w, &h, &channels, 1);
+  int w, h;
+  uint8_t *src = test_load_png(path, &w, &h);
   if (!src) {
     fprintf(stderr, "error: cannot load '%s'\n", path);
     return 1;
@@ -90,7 +85,7 @@ int main(int argc, char **argv) {
   size_t n = (size_t)w * (size_t)h;
   uint8_t *frame = malloc(n);
   if (!frame) {
-    stbi_image_free(src);
+    test_free_image(src);
     return 1;
   }
 
@@ -110,7 +105,7 @@ int main(int argc, char **argv) {
   }
 
   free(frame);
-  stbi_image_free(src);
+  test_free_image(src);
 
   printf("\n%d/%d levels decoded\n", NUM_LEVELS - failures, NUM_LEVELS);
   if (failures) {

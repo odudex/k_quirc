@@ -19,13 +19,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define STB_IMAGE_IMPLEMENTATION
-#define STBI_ONLY_PNG
-#define STBI_NO_LINEAR
-#define STBI_NO_HDR
-#include "stb_image.h"
-
 #include "k_quirc.h"
+#include "test_image.h"
 
 #ifndef INVERTED_VECTORS_DIR
 #define INVERTED_VECTORS_DIR "inverted/vectors"
@@ -112,8 +107,7 @@ static int read_frame(k_quirc_t *q, const uint8_t *image, int w, int h,
 }
 
 static uint8_t *load(const char *path, int *w, int *h) {
-  int channels;
-  uint8_t *image = stbi_load(path, w, h, &channels, 1);
+  uint8_t *image = test_load_png(path, w, h);
 
   if (!image)
     fprintf(stderr, "error: cannot load '%s'\n", path);
@@ -175,9 +169,9 @@ int main(int argc, char **argv) {
           "read by k_quirc_decode_grayscale without find_inverted");
 
     printf("  %-60s %s\n", name, failures == before ? "ok" : "FAILED");
-    stbi_image_free(image);
+    test_free_image(image);
   }
-  stbi_image_free(normal);
+  test_free_image(normal);
 
   if (failures) {
     printf("\nFAIL: %d check(s)\n", failures);

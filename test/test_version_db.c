@@ -107,11 +107,11 @@ int main(void) {
         continue;
       }
 
-      /* The decoder computes lb_count by integer division at
-       * k_quirc_decode.c:474. That is only meaningful if the division is
-       * exact -- an inexact remainder means the block description does not
-       * account for every codeword, and every block then de-interleaves at
-       * the wrong stride. This is the check that catches the v25/Q bug. */
+      /* The decoder computes lb_count by integer division in codestream_ecc().
+       * That is only meaningful if the division is exact -- an inexact
+       * remainder means the block description does not account for every
+       * codeword, and every block then de-interleaves at the wrong stride.
+       * This is the check that catches the v25/Q bug. */
       const int rem = info->data_bytes - bs * ns;
       if (rem < 0 || rem % (bs + 1) != 0) {
         fail(v, name,
@@ -136,7 +136,7 @@ int main(void) {
         fail(v, name, "data codewords %d != ISO %d", data_cw,
              iso_data_codewords[v][e]);
 
-      /* ecc_offset (k_quirc_decode.c:477) must stay inside the codewords. */
+      /* ecc_offset (in codestream_ecc()) must stay inside the codewords. */
       if (dw * bc + lb_count > info->data_bytes)
         fail(v, name, "ecc_offset %d exceeds data_bytes %d", dw * bc + lb_count,
              info->data_bytes);
