@@ -2417,20 +2417,24 @@ ALWAYS_INLINE float dist2(const struct quirc_point *a,
   return dx * dx + dy * dy;
 }
 
-/* Maximum candidate triplets to evaluate before selecting the best */
-#define MAX_CANDIDATES 16
+/* Maximum candidate triplets to keep (insertion-sorted, evicting worst). */
+#define MAX_CANDIDATES 96
 
 struct triplet_candidate {
-  int leg1, vertex, leg2;
-  float score; /* higher = better (leg_ratio * (1 - pyth_error)) */
+  uint8_t leg1, vertex, leg2;
+  float score; /* higher = better (leg_ratio * (1 - pyth_error), tighter wins
+                  ties) */
 };
 
 static void geometric_grouping(struct k_quirc *q) {
   int n = q->num_capstones;
   struct triplet_candidate candidates[MAX_CANDIDATES];
   int ncand = 0;
+  float inv_frame_d2 =
+      1.0f / ((float)q->w * (float)q->w + (float)q->h * (float)q->h + 1.0f);
 
-  /* Collect all valid right-angle triplets */
+  /* Collect top right-angle triplets (keeping the best MAX_CANDIDATES so early
+   * cross-code triplets cannot crowd out later codes in multi-QR frames). */
   for (int i = 0; i < n - 2; i++) {
     for (int j = i + 1; j < n - 1; j++) {
       for (int k = j + 1; k < n; k++) {
@@ -2481,27 +2485,25 @@ static void geometric_grouping(struct k_quirc *q) {
         if (leg_ratio < 0.1f)
           continue;
 
-        if (ncand < MAX_CANDIDATES) {
-          candidates[ncand].leg1 = leg1;
-          candidates[ncand].vertex = vertex;
-          candidates[ncand].leg2 = leg2;
-          /* Score: prefer square triangles with perfect right angles */
-          candidates[ncand].score = leg_ratio * (1.0f - pyth_error);
-          ncand++;
+        /* Prefer square right-angle triangles; break near-ties toward tighter
+         * triplets so cross-QR squares in multi-code frames do not steal
+         * capstones from individual codes. */
+        float score =
+            leg_ratio * (1.0f - pyth_error) - 0.01f * (d2_hyp * inv_frame_d2);
+        if (ncand == MAX_CANDIDATES && score <= candidates[ncand - 1].score)
+          continue;
+
+        int pos = (ncand < MAX_CANDIDATES) ? ncand++ : MAX_CANDIDATES - 1;
+        while (pos > 0 && candidates[pos - 1].score < score) {
+          candidates[pos] = candidates[pos - 1];
+          pos--;
         }
+        candidates[pos].leg1 = (uint8_t)leg1;
+        candidates[pos].vertex = (uint8_t)vertex;
+        candidates[pos].leg2 = (uint8_t)leg2;
+        candidates[pos].score = score;
       }
     }
-  }
-
-  /* Sort candidates by score descending (simple insertion sort) */
-  for (int i = 1; i < ncand; i++) {
-    struct triplet_candidate tmp = candidates[i];
-    int j = i - 1;
-    while (j >= 0 && candidates[j].score < tmp.score) {
-      candidates[j + 1] = candidates[j];
-      j--;
-    }
-    candidates[j + 1] = tmp;
   }
 
   /* Record grids in score order, skipping capstones already used */
