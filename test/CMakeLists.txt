@@ -78,6 +78,10 @@ k_quirc_add_std_test(k_quirc_falloff_test test_falloff.c)
 target_compile_definitions(k_quirc_falloff_test PRIVATE FALLOFF_VECTORS_DIR="${CONVERGENCE_DIR}")
 add_test(NAME falloff COMMAND k_quirc_falloff_test)
 
+k_quirc_add_std_test(k_quirc_finder_noise_test test_finder_noise.c)
+target_compile_definitions(k_quirc_finder_noise_test PRIVATE NOISE_VECTOR="${CLEAN_V6_VECTOR}")
+add_test(NAME finder_noise COMMAND k_quirc_finder_noise_test)
+
 k_quirc_add_std_test(k_quirc_convergence_test test_convergence.c)
 target_compile_definitions(k_quirc_convergence_test PRIVATE CONVERGENCE_VECTORS_DIR="${CONVERGENCE_DIR}")
 add_test(NAME convergence COMMAND k_quirc_convergence_test --min-lock 10 --min-yield 100)
