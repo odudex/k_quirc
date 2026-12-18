@@ -1323,9 +1323,15 @@ ALWAYS_INLINE int line_run_bounded(const struct k_quirc *q, int x, int y,
  * The acceptance bounds 14*run[2] >= 4*span and 28*run[k] <= 8*span imply
  * run[k] <= (8/28)*(14/4)*run[2] == run[2] for every k != 2, so outer runs
  * never need to scan past run[2] + 1 and can reject immediately on 0 or
- * > run[2], avoiding long vertical/diagonal walks across PSRAM. */
-static bool finder_cross_section(const struct k_quirc *q, int x, int y, int dx,
-                                 int dy, int *mid, int *stone_len) {
+ * > run[2], avoiding long vertical/diagonal walks across PSRAM.
+ *
+ * A line that fails only because a ring or gap run came out too short is
+ * reported as CROSS_SHORT: that is what a single noise pixel does to it. */
+enum cross_result { CROSS_OK, CROSS_SHORT, CROSS_FAIL };
+
+static enum cross_result finder_cross_section(const struct k_quirc *q, int x,
+                                              int y, int dx, int dy, int *mid,
+                                              int *stone_len) {
   int run[5]; /* ring, gap, stone, gap, ring */
   int back = line_run_bounded(q, x, y, -dx, -dy, true, INT_MAX);
   int fwd = line_run_bounded(q, x, y, dx, dy, true, INT_MAX);
@@ -1338,18 +1344,18 @@ static bool finder_cross_section(const struct k_quirc *q, int x, int y, int dx,
 
   run[1] = line_run_bounded(q, bx, by, -dx, -dy, false, lim);
   if (run[1] == 0 || run[1] > r2)
-    return false;
+    return CROSS_FAIL;
   run[3] = line_run_bounded(q, fx, fy, dx, dy, false, lim);
   if (run[3] == 0 || run[3] > r2)
-    return false;
+    return CROSS_FAIL;
   run[0] = line_run_bounded(q, bx - run[1] * dx, by - run[1] * dy, -dx, -dy,
                             true, lim);
   if (run[0] == 0 || run[0] > r2)
-    return false;
+    return CROSS_FAIL;
   run[4] = line_run_bounded(q, fx + run[3] * dx, fy + run[3] * dy, dx, dy, true,
                             lim);
   if (run[4] == 0 || run[4] > r2)
-    return false;
+    return CROSS_FAIL;
 
   *mid = (fwd - back) / 2;
   if (stone_len)
@@ -1358,29 +1364,55 @@ static bool finder_cross_section(const struct k_quirc *q, int x, int y, int dx,
   /* A gap or ring of 1/4 to 2 modules, a stone of 2 to 4.5 */
   int span = run[0] + run[1] + run[2] + run[3] + run[4];
   if (14 * r2 < 4 * span || 14 * r2 > 9 * span)
-    return false;
+    return CROSS_FAIL;
   int max8 = 8 * span;
-  if (28 * run[0] < span || 28 * run[0] > max8 || 28 * run[1] < span ||
-      28 * run[1] > max8 || 28 * run[3] < span || 28 * run[3] > max8 ||
-      28 * run[4] < span || 28 * run[4] > max8)
-    return false;
-  return true;
+  if (28 * run[0] > max8 || 28 * run[1] > max8 || 28 * run[3] > max8 ||
+      28 * run[4] > max8)
+    return CROSS_FAIL;
+  if (28 * run[0] < span || 28 * run[1] < span || 28 * run[3] < span ||
+      28 * run[4] < span)
+    return CROSS_SHORT;
+  return CROSS_OK;
+}
+
+/* finder_cross_section(), and if a run came out too short, the same line once
+ * on either side, a quarter of the stone `stone` away.  A noise pixel in a
+ * ring or gap cuts one line through a finder, rarely three; a dense data
+ * pattern that fails the ratio is turned away at once, so clean frames pay
+ * nothing.  `mid` is along the line, so it holds for the original point too. */
+static bool finder_cross_near(const struct k_quirc *q, int x, int y, int dx,
+                              int dy, int stone, int *mid, int *stone_len) {
+  enum cross_result r = finder_cross_section(q, x, y, dx, dy, mid, stone_len);
+  if (r != CROSS_SHORT)
+    return r == CROSS_OK;
+
+  int shift = stone / 4 > 1 ? stone / 4 : 1;
+  for (int side = -1; side <= 1; side += 2) {
+    int sx = x - side * shift * dy, sy = y + side * shift * dx;
+    if (sx < 0 || sy < 0 || sx >= q->w || sy >= q->h ||
+        q->pixels[sy * q->w + sx] == QUIRC_PIXEL_WHITE)
+      continue;
+    if (finder_cross_section(q, sx, sy, dx, dy, mid, stone_len) == CROSS_OK)
+      return true;
+  }
+  return false;
 }
 
 /* The column through a candidate's stone finds the finder's middle row, that
- * row its centre, and the diagonals through the centre confirm it. */
+ * row its centre, and the diagonals through the centre confirm it.  `stone_w`
+ * is the stone's width on the candidate row. */
 static bool finder_cross_check(const struct k_quirc *q, int x, int y,
-                               int *v_stone, int *h_stone) {
+                               int stone_w, int *v_stone, int *h_stone) {
   int mid;
 
-  if (!finder_cross_section(q, x, y, 0, 1, &mid, v_stone))
+  if (!finder_cross_near(q, x, y, 0, 1, stone_w, &mid, v_stone))
     return false;
   y += mid;
-  if (!finder_cross_section(q, x, y, 1, 0, &mid, h_stone))
+  if (!finder_cross_near(q, x, y, 1, 0, *v_stone, &mid, h_stone))
     return false;
   x += mid;
-  return finder_cross_section(q, x, y, 1, 1, &mid, NULL) &&
-         finder_cross_section(q, x, y, 1, -1, &mid, NULL);
+  return finder_cross_near(q, x, y, 1, 1, *h_stone, &mid, NULL) &&
+         finder_cross_near(q, x, y, 1, -1, *h_stone, &mid, NULL);
 }
 
 /* Kept out-of-line so finder_scan() stays small, register-resident, and free
@@ -1399,7 +1431,7 @@ __attribute__((noinline)) static void test_capstone(struct k_quirc *q, int x,
     return;
 
   int v_stone = 0, h_stone = 0;
-  if (!finder_cross_check(q, stone_x + pb[2] / 2, y, &v_stone, &h_stone))
+  if (!finder_cross_check(q, stone_x + pb[2] / 2, y, pb[2], &v_stone, &h_stone))
     return;
 
   /* Flood the inner stone first: a real finder's stone is an isolated 3x3
