@@ -470,20 +470,25 @@ struct finder_cand {
   int16_t pb[5];
 };
 
-/* Check 1:1:3:1:1 finder ratio for a completed run ending at white pixel x. */
+/* Check 1:1:3:1:1 finder ratio for a completed run ending at white pixel x.
+ * Each ring and gap must be within 3/4 of a module of one module, the stone
+ * within 3/4 of a module of three.  The module is a quarter of the two rings
+ * and two gaps together, a sum that stays put when the threshold fattens the
+ * dark runs, since a ring gains what the gap beside it loses.
+ *
+ * Runs are compared at 16 times their length so the module keeps its
+ * fraction.  Rounded down to whole pixels, a module of 2.75 counted as 2 and
+ * the stone had to be 5 to 7 pixels: the 9 of a finder narrowed by tilt
+ * failed on every row. */
 ALWAYS_INLINE bool finder_ratio_match(int r0, int r1, int r2, int r3, int r4) {
   if (r2 <= r1 || r2 <= r3)
     return false;
-  int avg = (r0 + r1 + r3 + r4) >> 2;
-  if (avg == 0)
-    avg = 1;
-  int err = (avg * 3) >> 2;
-  int lo = avg - err;
-  int hi = avg + err;
-  int lo3 = avg * 3 - err;
-  int hi3 = avg * 3 + err;
-  return r0 >= lo && r0 <= hi && r1 >= lo && r1 <= hi && r2 >= lo3 &&
-         r2 <= hi3 && r3 >= lo && r3 <= hi && r4 >= lo && r4 <= hi;
+  int sum = r0 + r1 + r3 + r4; /* four modules: 16 * run against sum */
+  int lo = sum, hi = 7 * sum;  /* 1/4 and 7/4 of a module */
+  int lo3 = 9 * sum, hi3 = 15 * sum;
+  return 16 * r0 >= lo && 16 * r0 <= hi && 16 * r1 >= lo && 16 * r1 <= hi &&
+         16 * r2 >= lo3 && 16 * r2 <= hi3 && 16 * r3 >= lo && 16 * r3 <= hi &&
+         16 * r4 >= lo && 16 * r4 <= hi;
 }
 
 /* Word-resident run scanner on a strictly binary row (pixels in {0, 1}),

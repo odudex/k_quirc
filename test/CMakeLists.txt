@@ -82,6 +82,10 @@ k_quirc_add_std_test(k_quirc_finder_noise_test test_finder_noise.c)
 target_compile_definitions(k_quirc_finder_noise_test PRIVATE NOISE_VECTOR="${CLEAN_V6_VECTOR}")
 add_test(NAME finder_noise COMMAND k_quirc_finder_noise_test)
 
+k_quirc_add_std_test(k_quirc_squeeze_test test_squeeze.c)
+target_compile_definitions(k_quirc_squeeze_test PRIVATE SQUEEZE_VECTOR="${CLEAN_V6_VECTOR}")
+add_test(NAME squeeze COMMAND k_quirc_squeeze_test)
+
 k_quirc_add_std_test(k_quirc_bleed_test test_bleed.c)
 target_compile_definitions(k_quirc_bleed_test PRIVATE BLEED_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/bleed/vectors")
 add_test(NAME bleed COMMAND k_quirc_bleed_test)
