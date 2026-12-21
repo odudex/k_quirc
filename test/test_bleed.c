@@ -11,7 +11,7 @@
  * once size and alignment pattern are right.
  *
  * The capture is held for a few frames in one context, as a scanner would
- * hold on it, and must decode to the full payload.
+ * hold on it, and must decode to the full payload by the frame set for it.
  */
 
 #include <stdio.h>
@@ -29,8 +29,11 @@ static const struct {
   const char *file;
   int version;
   int payload_len;
+  int by_frame; /* the latest frame it may first decode on */
 } vectors[] = {
-    {"screen_v17_bright.png", 17, 500},
+    /* The first frame takes both the size check and the lenient alignment
+     * search; the size check alone reads it from the second */
+    {"screen_v17_bright.png", 17, 500, 1},
 };
 #define NUM_VECTORS ((int)(sizeof(vectors) / sizeof(vectors[0])))
 
@@ -86,8 +89,12 @@ int main(int argc, char **argv) {
 
     int locked = frames_to_decode(image, w, h, vectors[v].version,
                                   vectors[v].payload_len);
-    if (locked > 0) {
+    if (locked > 0 && locked <= vectors[v].by_frame) {
       printf("  %-28s decoded on frame %d\n", vectors[v].file, locked);
+    } else if (locked > 0) {
+      printf("  %-28s decoded on frame %d, due by frame %d\n", vectors[v].file,
+             locked, vectors[v].by_frame);
+      failures++;
     } else {
       printf("  %-28s NOT decoded\n", vectors[v].file);
       failures++;
@@ -96,7 +103,7 @@ int main(int argc, char **argv) {
   }
 
   if (failures) {
-    printf("\nFAIL: %d capture(s) did not decode\n", failures);
+    printf("\nFAIL: %d capture(s) did not decode in time\n", failures);
     return 1;
   }
   printf("\nPASS\n");
