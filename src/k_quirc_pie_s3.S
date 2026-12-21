@@ -32,6 +32,7 @@ k_quirc_binarize_pie:
     ee.vldbc.8 q7, a6
     mov a6, a2                  /* a6 = store pointer, a2 = load pointer */
     srli a7, a3, 1              /* a7 = pairs of 16-pixel blocks */
+    beqz a5, 4f                 /* t_stride == 0: constant threshold */
     loopnez a7, 2f
     ee.vldbc.8.xp q1, a4, a5
     ee.vld.128.ip q0, a2, 16
@@ -58,7 +59,33 @@ k_quirc_binarize_pie:
     ee.vst.128.ip q0, a6, 16
 3:
     retw.n
+
+4:                              /* constant threshold (t_stride == 0) */
+    ee.vldbc.8 q1, a4
+    ee.xorq q1, q1, q6
+    loopnez a7, 5f
+    ee.vld.128.ip q0, a2, 16
+    ee.vld.128.ip q2, a2, 16
+    ee.xorq q0, q0, q6
+    ee.xorq q2, q2, q6
+    ee.vcmp.lt.s8 q0, q0, q1
+    ee.vcmp.lt.s8 q2, q2, q1
+    ee.andq q0, q0, q7
+    ee.andq q2, q2, q7
+    ee.vst.128.ip q0, a6, 16
+    ee.vst.128.ip q2, a6, 16
+5:
+    bbci a3, 0, 6f
+    ee.vld.128.ip q0, a2, 16
+    ee.xorq q0, q0, q6
+    ee.vcmp.lt.s8 q0, q0, q1
+    ee.andq q0, q0, q7
+    ee.vst.128.ip q0, a6, 16
+6:
+    retw.n
     .size k_quirc_binarize_pie, .-k_quirc_binarize_pie
+
+    .align 4                    /* entry needs a 4-byte boundary */
 
 /* void k_quirc_invert_pie(uint8_t *pixels, int blocks)
  *
