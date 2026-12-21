@@ -28,6 +28,7 @@ All self-contained tests are registered with CTest (see each `.c` file header fo
 | `k_quirc_flood_fill_test` | Flood-fill span stack exhaustion (`QUIRC_FLOOD_FILL_STACK=16`) and region-cap resilience |
 | `k_quirc_bimodal_test` | Strictly two-level (`{51, light}`) images across `light` levels to verify Otsu plateau midpoint |
 | `k_quirc_falloff_test` | Corner-vignetted frames (down to 25% light at the frame corner) over multiple frames |
+| `k_quirc_bleed_test` | ESP32-P4 captures of dense codes on a bright screen: white bleeds into the modules, the grid size is estimated a version out and the alignment pattern fails the strict search |
 | `k_quirc_convergence_test` | Adaptive-threshold loop lock, yield, and hunting over degraded frames (see [convergence/README.md](convergence/README.md)) |
 | `k_quirc_multi_qr_test` | Multiple QR codes per frame, up to eight on a tightly packed sheet, out-of-range index checks, and `k_quirc_decode_grayscale()` `max_results` capping |
 | `k_quirc_build_configs_test` | Global Otsu fallback (`K_QUIRC_BILINEAR_THRESHOLD` off), `K_QUIRC_ADAPTIVE_THRESHOLD` off, ignored `find_inverted`, and `K_QUIRC_DEBUG` |
