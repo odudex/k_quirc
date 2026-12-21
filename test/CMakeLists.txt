@@ -82,6 +82,10 @@ k_quirc_add_std_test(k_quirc_finder_noise_test test_finder_noise.c)
 target_compile_definitions(k_quirc_finder_noise_test PRIVATE NOISE_VECTOR="${CLEAN_V6_VECTOR}")
 add_test(NAME finder_noise COMMAND k_quirc_finder_noise_test)
 
+k_quirc_add_std_test(k_quirc_bleed_test test_bleed.c)
+target_compile_definitions(k_quirc_bleed_test PRIVATE BLEED_VECTORS_DIR="${CMAKE_CURRENT_SOURCE_DIR}/bleed/vectors")
+add_test(NAME bleed COMMAND k_quirc_bleed_test)
+
 k_quirc_add_std_test(k_quirc_convergence_test test_convergence.c)
 target_compile_definitions(k_quirc_convergence_test PRIVATE CONVERGENCE_VECTORS_DIR="${CONVERGENCE_DIR}")
 add_test(NAME convergence COMMAND k_quirc_convergence_test --min-lock 10 --min-yield 100)
