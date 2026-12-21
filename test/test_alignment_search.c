@@ -155,6 +155,53 @@ static void check_found(int off_x, int off_y, bool unfilled) {
   k_quirc_destroy(q);
 }
 
+/* A centre module bridged to a large dark block must not flood the whole block
+ * or anchor the grid on that region. */
+static void check_bridged_centre(void) {
+  k_quirc_t *q = new_decoder();
+  if (!q)
+    return;
+
+  struct quirc_grid *grid = &q->grids[0];
+  place_finders(q, grid, 7 * PITCH, 7 * PITCH);
+  for (int my = 80; my <= 84; my++) {
+    for (int mx = 80; mx <= 84; mx++) {
+      int ring = abs(mx - 82) > abs(my - 82) ? abs(mx - 82) : abs(my - 82);
+      if (ring != 1)
+        fill_module(q, mx, my, QUIRC_PIXEL_BLACK);
+    }
+  }
+  /* Large dark block to the right of the pattern, bridged via a 1-px line
+   * offset from the white-ring module centres so the 5x5 match still holds. */
+  for (int y = 510; y < 560; y++)
+    for (int x = 550; x < 596; x++)
+      q->pixels[y * SIZE + x] = QUIRC_PIXEL_BLACK;
+  int bridge_y = 30 + 82 * PITCH + 1;
+  for (int x = 30 + 82 * PITCH; x <= 550; x++)
+    q->pixels[bridge_y * SIZE + x] = QUIRC_PIXEL_BLACK;
+
+  int centre = 30 + 82 * PITCH + PITCH / 2;
+  grid->align.x = centre;
+  grid->align.y = centre;
+  find_alignment_pattern(q, 0);
+
+  if (abs(grid->align.x - centre) > PITCH / 2 ||
+      abs(grid->align.y - centre) > PITCH / 2) {
+    printf("FAIL bridged centre: align (%d,%d), expected (%d,%d)\n",
+           grid->align.x, grid->align.y, centre, centre);
+    failures++;
+  } else if (grid->align_region != -1) {
+    printf("FAIL bridged centre: anchored on region %d\n", grid->align_region);
+    failures++;
+  } else if (q->pixels[559 * SIZE + 595] != QUIRC_PIXEL_BLACK) {
+    printf("FAIL bridged centre: flood fill was not capped\n");
+    failures++;
+  } else {
+    printf("ok   bridged centre (flood fill capped, not anchored)\n");
+  }
+  k_quirc_destroy(q);
+}
+
 int main(void) {
   check_left_alone("estimate far outside the image", 8678, 250901, 7 * PITCH,
                    7 * PITCH);
@@ -172,6 +219,7 @@ int main(void) {
   check_found(-4, -4, false);
   check_found(0, 0, true);
   check_found(3, -2, true);
+  check_bridged_centre();
 
   if (failures) {
     printf("%d alignment search test(s) failed\n", failures);

@@ -4,11 +4,11 @@
  * A dense code on a bright screen, photographed by an ESP32-P4 camera: the
  * white bleeds into the black modules, the capstone rings look thin and the
  * size estimate lands a version out (89 modules for this version 17 code,
- * 85).  The version field is no help here, being as washed out as the rest,
- * and the alignment pattern's thinned rings fail the strict search, which
- * starts from finder edges the bleed has shifted.  Every frame then failed
- * data ECC at every threshold the loop tries, although the pixels read fine
- * once size and alignment pattern are right.
+ * 85).  The finder-corner perspective is mis-scaled by the thinned rings and
+ * misses the version blocks, while the alignment pattern's thinned rings fail
+ * the strict search, which starts from finder edges the bleed has shifted.
+ * Every frame then failed data ECC at every threshold the loop tries,
+ * although the pixels read fine once size and alignment pattern are right.
  *
  * The capture is held for a few frames in one context, as a scanner would
  * hold on it, and must decode to the full payload by the frame set for it.

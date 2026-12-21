@@ -1075,7 +1075,7 @@ static int region_code_capped(struct k_quirc *q, int x, int y, int max_area) {
   return box->count ? region : -1;
 }
 
-static int region_code(struct k_quirc *q, int x, int y) {
+static inline int region_code(struct k_quirc *q, int x, int y) {
   return region_code_capped(q, x, y, INT_MAX);
 }
 
@@ -1361,9 +1361,12 @@ static enum cross_result finder_cross_section(const struct k_quirc *q, int x,
   if (stone_len)
     *stone_len = r2;
 
-  /* A gap or ring of 1/4 to 2 modules, a stone of 2 to 4.5 */
+  /* A gap or ring of 1/4 to 2 modules, a stone of 2 to 4.5.  Check short runs
+   * before the upper stone bound: a noise pixel cutting a ring or gap also
+   * shrinks `span`, which can push 14 * r2 past 9 * span even though the stone
+   * itself is fine. */
   int span = run[0] + run[1] + run[2] + run[3] + run[4];
-  if (14 * r2 < 4 * span || 14 * r2 > 9 * span)
+  if (14 * r2 < 4 * span)
     return CROSS_FAIL;
   int max8 = 8 * span;
   if (28 * run[0] > max8 || 28 * run[1] > max8 || 28 * run[3] > max8 ||
@@ -1372,21 +1375,28 @@ static enum cross_result finder_cross_section(const struct k_quirc *q, int x,
   if (28 * run[0] < span || 28 * run[1] < span || 28 * run[3] < span ||
       28 * run[4] < span)
     return CROSS_SHORT;
+  if (14 * r2 > 9 * span)
+    return CROSS_FAIL;
   return CROSS_OK;
 }
 
 /* finder_cross_section(), and if a run came out too short, the same line once
- * on either side, a quarter of the stone `stone` away.  A noise pixel in a
- * ring or gap cuts one line through a finder, rarely three; a dense data
- * pattern that fails the ratio is turned away at once, so clean frames pay
- * nothing.  `mid` is along the line, so it holds for the original point too. */
+ * on either side, a quarter of the stone `stone` away (an eighth in each axis
+ * on diagonals, where stepping in both x and y shrinks an axis-aligned
+ * stone's chord by 2 * shift and would push a 45-degree stone onto its gap).
+ * A noise pixel in a ring or gap cuts one line through a finder, rarely three;
+ * a dense data pattern that fails the ratio is turned away at once, so clean
+ * frames pay nothing.  `mid` is along the line, so it holds for the original
+ * point too. */
 static bool finder_cross_near(const struct k_quirc *q, int x, int y, int dx,
                               int dy, int stone, int *mid, int *stone_len) {
   enum cross_result r = finder_cross_section(q, x, y, dx, dy, mid, stone_len);
   if (r != CROSS_SHORT)
     return r == CROSS_OK;
 
-  int shift = stone / 4 > 1 ? stone / 4 : 1;
+  int shift = (dx && dy) ? stone / 8 : stone / 4;
+  if (shift < 1)
+    shift = 1;
   for (int side = -1; side <= 1; side += 2) {
     int sx = x - side * shift * dy, sy = y + side * shift * dx;
     if (sx < 0 || sy < 0 || sx >= q->w || sy >= q->h ||
@@ -1553,50 +1563,41 @@ static void finder_scan(struct k_quirc *q, int y) {
 }
 
 /* Cells of the 5x5 alignment pattern that disagree with the image around a
- * centre, 16.16, a module being (ux, uy) along u and (vx, vy) along v.  Aborts
- * as soon as errors exceed `limit`.  Checks centre (dark), then the 8 white
- * ring cells, then the 16 outer dark cells so mismatches exit early. */
+ * centre (px, py) in 16.16, using precomputed 16.16 cell offsets (ox, oy)
+ * ordered with centre dark first, then alternating inner white and outer dark
+ * cells so solid-light (bleed) and solid-dark areas abort early. */
 ALWAYS_INLINE int alignment_pattern_errors_limited(const struct k_quirc *q,
-                                                   int px, int py, int ux,
-                                                   int uy, int vx, int vy,
-                                                   int limit) {
+                                                   int px, int py,
+                                                   const int ox[25],
+                                                   const int oy[25], int rx,
+                                                   int ry, int limit) {
   const quirc_pixel_t *pixels = q->pixels;
   const unsigned w = (unsigned)q->w;
   const unsigned h = (unsigned)q->h;
+  static const uint8_t want_dark[25] = {1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
+                                        0, 1, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1};
   int errors = 0;
+  int cx = px >> 16;
+  int cy = py >> 16;
 
-  /* Centre cell (0, 0): must be dark */
-  {
-    unsigned x = (unsigned)(px >> 16);
-    unsigned y = (unsigned)(py >> 16);
-    if (!(x < w && y < h && pixels[y * w + x] != QUIRC_PIXEL_WHITE)) {
-      if (++errors > limit)
-        return errors;
+  if (LIKELY(cx >= rx && cx < (int)w - rx && cy >= ry && cy < (int)h - ry)) {
+    for (int k = 0; k < 25; k++) {
+      unsigned x = (unsigned)((px + ox[k]) >> 16);
+      unsigned y = (unsigned)((py + oy[k]) >> 16);
+      if ((pixels[y * w + x] != QUIRC_PIXEL_WHITE) != want_dark[k]) {
+        if (++errors > limit)
+          return errors;
+      }
     }
-  }
-
-  /* Inner white ring (8 cells): must be light */
-  static const int8_t ring1[8][2] = {{-1, -1}, {0, -1}, {1, -1}, {-1, 0},
-                                     {1, 0},   {-1, 1}, {0, 1},  {1, 1}};
-  for (int k = 0; k < 8; k++) {
-    unsigned x = (unsigned)((px + ring1[k][0] * ux + ring1[k][1] * vx) >> 16);
-    unsigned y = (unsigned)((py + ring1[k][0] * uy + ring1[k][1] * vy) >> 16);
-    if (x < w && y < h && pixels[y * w + x] != QUIRC_PIXEL_WHITE) {
-      if (++errors > limit)
-        return errors;
-    }
-  }
-
-  /* Outer dark ring (16 cells): must be dark */
-  static const int8_t ring2[16][2] = {
-      {-2, -2}, {-1, -2}, {0, -2}, {1, -2}, {2, -2}, {-2, -1}, {2, -1}, {-2, 0},
-      {2, 0},   {-2, 1},  {2, 1},  {-2, 2}, {-1, 2}, {0, 2},   {1, 2},  {2, 2}};
-  for (int k = 0; k < 16; k++) {
-    unsigned x = (unsigned)((px + ring2[k][0] * ux + ring2[k][1] * vx) >> 16);
-    unsigned y = (unsigned)((py + ring2[k][0] * uy + ring2[k][1] * vy) >> 16);
-    if (!(x < w && y < h && pixels[y * w + x] != QUIRC_PIXEL_WHITE)) {
-      if (++errors > limit)
-        return errors;
+  } else {
+    for (int k = 0; k < 25; k++) {
+      unsigned x = (unsigned)((px + ox[k]) >> 16);
+      unsigned y = (unsigned)((py + oy[k]) >> 16);
+      int is_dark = (x < w && y < h && pixels[y * w + x] != QUIRC_PIXEL_WHITE);
+      if (is_dark != want_dark[k]) {
+        if (++errors > limit)
+          return errors;
+      }
     }
   }
 
@@ -1658,17 +1659,13 @@ static bool far_corner_half_module(const struct k_quirc *q,
  * that far out costs the read.  So slide the pattern over the neighbourhood in
  * half modules, and take the best match nearest the estimate.
  */
-static bool find_alignment_within(struct k_quirc *q, int index,
-                                  int max_errors) {
+static bool find_alignment_within(struct k_quirc *q, int index, int max_errors,
+                                  bool label_region, int ux, int uy, int vx,
+                                  int vy) {
   struct quirc_grid *qr = &q->grids[index];
-  int ux, uy, vx, vy;
 
   if (qr->align.x < 0 || qr->align.y < 0 || qr->align.x >= q->w ||
       qr->align.y >= q->h)
-    return false;
-
-  if (!far_corner_half_module(q, qr, 1, &ux, &uy) ||
-      !far_corner_half_module(q, qr, 3, &vx, &vy))
     return false;
 
   int x0 = qr->align.x * 65536 + 32768;
@@ -1680,6 +1677,22 @@ static bool find_alignment_within(struct k_quirc *q, int index,
   if (reach < 6)
     reach = 6;
   const int ux2 = 2 * ux, uy2 = 2 * uy, vx2 = 2 * vx, vy2 = 2 * vy;
+
+  /* Centre dark cell, then alternating inner-white / outer-dark pairs, then
+   * the remaining outer-dark cells; matches want_dark[] above. */
+  static const int8_t pts[25][2] = {
+      {0, 0},  {-1, -1}, {-2, -2}, {0, -1},  {0, -2}, {1, -1},  {2, -2},
+      {-1, 0}, {-2, 0},  {1, 0},   {2, 0},   {-1, 1}, {-2, 2},  {0, 1},
+      {0, 2},  {1, 1},   {2, 2},   {-1, -2}, {1, -2}, {-2, -1}, {2, -1},
+      {-2, 1}, {2, 1},   {-1, 2},  {1, 2},
+  };
+  int ox[25], oy[25];
+  for (int k = 0; k < 25; k++) {
+    ox[k] = pts[k][0] * ux2 + pts[k][1] * vx2;
+    oy[k] = pts[k][0] * uy2 + pts[k][1] * vy2;
+  }
+  int rx = ((2 * (abs(ux2) + abs(vx2))) >> 16) + 2;
+  int ry = ((2 * (abs(uy2) + abs(vy2))) >> 16) + 2;
 
   /* Expand in concentric rings from (0, 0) so `best` drops early (usually to
    * 0), letting later positions abort on their first mismatching cell. */
@@ -1695,8 +1708,8 @@ static bool find_alignment_within(struct k_quirc *q, int index,
         if (limit < 0)
           continue;
         int errors = alignment_pattern_errors_limited(q, x0 + i * ux + j * vx,
-                                                      y0 + i * uy + j * vy, ux2,
-                                                      uy2, vx2, vy2, limit);
+                                                      y0 + i * uy + j * vy, ox,
+                                                      oy, rx, ry, limit);
         if (errors < best || (errors == best && d < best_d)) {
           best = errors;
           best_i = i;
@@ -1715,8 +1728,8 @@ static bool find_alignment_within(struct k_quirc *q, int index,
   for (int j = best_j - 1; j <= best_j + 1; j++) {
     for (int i = best_i - 1; i <= best_i + 1; i++) {
       if (alignment_pattern_errors_limited(q, x0 + i * ux + j * vx,
-                                           y0 + i * uy + j * vy, ux2, uy2, vx2,
-                                           vy2, best) != best)
+                                           y0 + i * uy + j * vy, ox, oy, rx, ry,
+                                           best) != best)
         continue;
       sum_i += i;
       sum_j += j;
@@ -1726,19 +1739,32 @@ static bool find_alignment_within(struct k_quirc *q, int index,
   qr->align.x = (x0 + (sum_i * ux + sum_j * vx) / n) >> 16;
   qr->align.y = (y0 + (sum_i * uy + sum_j * vy) / n) >> 16;
 
-  /* The centre module's own centre of mass is finer still, where it stands
-   * alone as it should.  The products outgrow an int on the largest images. */
-  int64_t cross =
-      (int64_t)(ux >> 7) * (vy >> 7) - (int64_t)(uy >> 7) * (vx >> 7);
-  int64_t module_area = (cross < 0 ? -cross : cross) >> 16;
-  int code = region_code(q, qr->align.x, qr->align.y);
-  if (code >= 0 && q->regions[code].count <= 3 * module_area)
-    qr->align_region = code;
+  if (label_region) {
+    /* The centre module's own centre of mass is finer still, where it stands
+     * alone as it should.  The products outgrow an int on the largest images.
+     * Cap the flood fill at the acceptance bound so a bridged centre does not
+     * flood the surrounding data matrix. */
+    int64_t cross =
+        (int64_t)(ux >> 7) * (vy >> 7) - (int64_t)(uy >> 7) * (vx >> 7);
+    int64_t module_area = (cross < 0 ? -cross : cross) >> 16;
+    int64_t max_area64 = 3 * module_area;
+    int max_area = max_area64 > INT_MAX ? INT_MAX : (int)max_area64;
+    if (max_area > 0) {
+      int code = region_code_capped(q, qr->align.x, qr->align.y, max_area);
+      if (code >= 0 && q->regions[code].count <= max_area)
+        qr->align_region = code;
+    }
+  }
   return true;
 }
 
-static bool find_alignment_pattern(struct k_quirc *q, int index) {
-  return find_alignment_within(q, index, ALIGNMENT_PATTERN_MAX_ERRORS);
+static inline bool find_alignment_pattern(struct k_quirc *q, int index) {
+  int ux, uy, vx, vy;
+  if (!far_corner_half_module(q, &q->grids[index], 1, &ux, &uy) ||
+      !far_corner_half_module(q, &q->grids[index], 3, &vx, &vy))
+    return false;
+  return find_alignment_within(q, index, ALIGNMENT_PATTERN_MAX_ERRORS, true, ux,
+                               uy, vx, vy);
 }
 
 /*
@@ -2155,8 +2181,7 @@ static void jiggle_perspective(struct k_quirc *q, int index) {
   }
 }
 
-/* The perspective through the capstone centres and qr->align, unjiggled. */
-static int fit_perspective(struct k_quirc *q, int index) {
+static int setup_qr_perspective(struct k_quirc *q, int index) {
   struct quirc_grid *qr = &q->grids[index];
   float gs = (float)qr->grid_size;
 
@@ -2179,14 +2204,30 @@ static int fit_perspective(struct k_quirc *q, int index) {
     mod[2][1] = gs - 7.0f;
   }
 
-  return perspective_setup_direct(qr->c, img, mod);
-}
-
-static int setup_qr_perspective(struct k_quirc *q, int index) {
-  if (!fit_perspective(q, index))
+  if (!perspective_setup_direct(qr->c, img, mod))
     return 0;
+
   jiggle_perspective(q, index);
   return 1;
+}
+
+/* Closed-form affine map through the three finder centres for grid size `gs`,
+ * immune to bleed thinning the finder edges and needing no 8x8 solve. */
+static void affine_perspective(const struct k_quirc *q,
+                               const struct quirc_grid *qr, int gs,
+                               float c[QUIRC_PERSPECTIVE_PARAMS]) {
+  const struct quirc_point *c0 = &q->capstones[qr->caps[0]].center;
+  const struct quirc_point *c1 = &q->capstones[qr->caps[1]].center;
+  const struct quirc_point *c2 = &q->capstones[qr->caps[2]].center;
+  float inv_s = 1.0f / (float)(gs - 7);
+  c[0] = (float)(c2->x - c1->x) * inv_s;
+  c[1] = (float)(c0->x - c1->x) * inv_s;
+  c[2] = (float)c1->x - 3.5f * (c[0] + c[1]);
+  c[3] = (float)(c2->y - c1->y) * inv_s;
+  c[4] = (float)(c0->y - c1->y) * inv_s;
+  c[5] = (float)c1->y - 3.5f * (c[3] + c[4]);
+  c[6] = 0.0f;
+  c[7] = 0.0f;
 }
 
 /* How well the timing rows and finders fit, from -1 to 1.  They lie along
@@ -2221,17 +2262,13 @@ static void affine_alignment(const struct k_quirc *q, struct quirc_grid *qr) {
  * estimate either. */
 #define GRID_SIZE_MARGIN 0.05f
 
-/* The grid size from finder size against spacing is off by a version or two
- * when white bleeds into the black modules, as on a bright screen: the
- * finder rings look thin.  A washed-out version block then confirms nothing.
- * Try the sizes a version or two either side and keep the one whose timing
- * rows fit best, before the alignment pattern is looked for, since the
- * search uses the size.  qr->align holds the capstone-edge intersection,
- * which is restored. */
+/* Fallback when neither the corner-based nor centre-based version block read
+ * confirmed the size: try the estimate and two versions either side under the
+ * closed-form affine map through the finder centres and keep the size whose
+ * timing rows fit clearly best, before the alignment search runs. */
 static void check_grid_size(struct k_quirc *q, int index) {
   static const int deltas[] = {0, -4, 4, -8, 8};
   struct quirc_grid *qr = &q->grids[index];
-  struct quirc_point align = qr->align;
   int estimate = qr->grid_size;
   int best_size = estimate;
   float base = -2.0f, best = -2.0f;
@@ -2241,19 +2278,19 @@ static void check_grid_size(struct k_quirc *q, int index) {
     if (gs < 25 || gs > 4 * QUIRC_MAX_VERSION + 17)
       continue;
     qr->grid_size = gs;
-    affine_alignment(q, qr);
-    if (!fit_perspective(q, index))
-      continue;
+    affine_perspective(q, qr, gs, qr->c);
     float fit = timing_fit(q, qr);
-    if (!deltas[n])
+    if (!deltas[n]) {
       base = fit;
+      if (base >= 1.0f - GRID_SIZE_MARGIN)
+        break;
+    }
     if (fit > best) {
       best = fit;
       best_size = gs;
     }
   }
 
-  qr->align = align;
   qr->grid_size = (best_size != estimate && best > base + GRID_SIZE_MARGIN)
                       ? best_size
                       : estimate;
@@ -2300,6 +2337,28 @@ static uint32_t read_version_block(const struct k_quirc *q,
   return word;
 }
 
+static uint32_t
+read_version_block_affine(const struct k_quirc *q,
+                          const float ac[QUIRC_PERSPECTIVE_PARAMS], int gs,
+                          bool left_of) {
+  struct sample_steps s;
+  uint32_t word = 0;
+
+  if (!sample_steps_at(ac, 0.0f, 0.0f, &s))
+    return 0;
+
+  for (int bit = 0; bit < 18; bit++) {
+    int across = bit % 3 - 4;
+    int along = bit / 3;
+    struct cell_cursor k;
+    cursor_set(&k, ac, left_of ? (gs - 7) + across : along,
+               left_of ? along : (gs - 7) + across);
+    if (fitness_line(q, &s, &k, DIR_U, 1, false) > 0)
+      word |= 1u << bit;
+  }
+  return word;
+}
+
 static int bit_errors(uint32_t word, int version) {
   int errors = 0;
   for (uint32_t x = word ^ version_codeword(version); x; x &= x - 1)
@@ -2307,14 +2366,26 @@ static int bit_errors(uint32_t word, int version) {
   return errors;
 }
 
+enum version_confirm {
+  VERSION_UNCONFIRMED = 0,
+  VERSION_BY_CENTRES = 1,
+  VERSION_BY_CORNERS = 2,
+};
+
 /* The stated version, if one within two of the estimate reads with the three
  * bit errors the parity corrects; else the estimate.  Below version 7 there
  * is only data where the block would be, and one random word in seventy
  * passes, so while the estimate leaves that open both copies must agree, or
- * one be exact. */
+ * one be exact.
+ *
+ * When bleed thins the finder rings, cap->c is mis-scaled and extrapolates
+ * the version blocks into the adjacent column.  If the corner-based read
+ * confirms nothing, sample once more through the finder centres, which bleed
+ * leaves in place; `confirmed` keeps the two apart so record_qr_grid() still
+ * knows whether the finder corners can be trusted for alignment. */
 static int stated_version(const struct k_quirc *q, const struct quirc_grid *qr,
-                          int estimate, bool *confirmed) {
-  *confirmed = false;
+                          int estimate, enum version_confirm *confirmed) {
+  *confirmed = VERSION_UNCONFIRMED;
   if (estimate < 5)
     return estimate;
 
@@ -2323,6 +2394,7 @@ static int stated_version(const struct k_quirc *q, const struct quirc_grid *qr,
       read_version_block(q, &q->capstones[qr->caps[0]], false);
   int best = estimate;
   int best_errors = 4;
+  int best_sum = INT_MAX;
 
   for (int v = estimate - 2; v <= estimate + 2; v++) {
     if (v < 7 || v > QUIRC_MAX_VERSION)
@@ -2332,18 +2404,52 @@ static int stated_version(const struct k_quirc *q, const struct quirc_grid *qr,
     bool fits = (estimate >= 7) ? (e0 <= 3 || e1 <= 3)
                                 : ((e0 <= 3 && e1 <= 3) || !e0 || !e1);
     int errors = (e0 < e1) ? e0 : e1;
-    if (fits && errors < best_errors) {
+    int sum = e0 + e1;
+    if (fits &&
+        (errors < best_errors || (errors == best_errors && sum < best_sum))) {
       best_errors = errors;
+      best_sum = sum;
       best = v;
     }
   }
-  *confirmed = best_errors <= 3;
+  if (best_errors <= 3) {
+    *confirmed = VERSION_BY_CORNERS;
+    return best;
+  }
+
+  static const int dv_order[5] = {0, -1, 1, -2, 2};
+  for (int i = 0; i < 5; i++) {
+    int v = estimate + dv_order[i];
+    if (v < 7 || v > QUIRC_MAX_VERSION)
+      continue;
+    int gs = 4 * v + 17;
+    float ac[QUIRC_PERSPECTIVE_PARAMS];
+    affine_perspective(q, qr, gs, ac);
+    uint32_t tr = read_version_block_affine(q, ac, gs, true);
+    uint32_t bl = read_version_block_affine(q, ac, gs, false);
+    int e0 = bit_errors(tr, v);
+    int e1 = bit_errors(bl, v);
+    bool fits = (estimate >= 7) ? (e0 <= 3 || e1 <= 3)
+                                : ((e0 <= 3 && e1 <= 3) || !e0 || !e1);
+    int errors = (e0 < e1) ? e0 : e1;
+    int sum = e0 + e1;
+    if (fits &&
+        (errors < best_errors || (errors == best_errors && sum < best_sum))) {
+      best_errors = errors;
+      best_sum = sum;
+      best = v;
+      if (sum == 0)
+        break;
+    }
+  }
+  if (best_errors <= 3)
+    *confirmed = VERSION_BY_CENTRES;
   return best;
 }
 
-/* Sets qr->grid_size, 0 if out of range.  Returns true if a version block
- * confirmed the size. */
-static bool measure_grid_size(struct k_quirc *q, int index) {
+/* Sets qr->grid_size, 0 if out of range.  Returns how a version block
+ * confirmed the size (if at all). */
+static enum version_confirm measure_grid_size(struct k_quirc *q, int index) {
   struct quirc_grid *qr = &q->grids[index];
 
   struct quirc_capstone *a = &(q->capstones[qr->caps[0]]);
@@ -2367,7 +2473,7 @@ static bool measure_grid_size(struct k_quirc *q, int index) {
   /* Finder size against finder spacing is good to a version or so: a pixel's
    * error in a corner is already a few percent. */
   int ver = (int)((grid_size_estimate - 15.0f) * 0.25f);
-  bool confirmed;
+  enum version_confirm confirmed;
   ver = stated_version(q, qr, ver, &confirmed);
   if (ver > QUIRC_MAX_VERSION) {
     /* Reject rather than clamp. Clamping produced a QUIRC_MAX_VERSION grid for
@@ -2379,7 +2485,7 @@ static bool measure_grid_size(struct k_quirc *q, int index) {
     K_QUIRC_LOGD(TAG, "QR version %d exceeds supported maximum %d", ver,
                  QUIRC_MAX_VERSION);
     qr->grid_size = 0;
-    return false;
+    return VERSION_UNCONFIRMED;
   }
 
   qr->grid_size = 4 * ver + 17;
@@ -2448,7 +2554,7 @@ static void record_qr_grid(struct k_quirc *q, int a, int b, int c) {
       return;
   }
 
-  bool size_confirmed = measure_grid_size(q, q->num_grids);
+  enum version_confirm size_confirmed = measure_grid_size(q, q->num_grids);
 
   if (qr->grid_size < 21)
     return;
@@ -2462,20 +2568,27 @@ static void record_qr_grid(struct k_quirc *q, int a, int b, int c) {
     return;
 
   /* From version 7 on a size no version block confirms is checked */
-  if (!size_confirmed && qr->grid_size >= 45)
+  if (size_confirmed == VERSION_UNCONFIRMED && qr->grid_size >= 45)
     check_grid_size(q, q->num_grids);
 
   if (qr->grid_size > 21) {
-    if (!find_alignment_pattern(q, q->num_grids) && !size_confirmed &&
+    int ux, uy, vx, vy;
+    bool have_vec = far_corner_half_module(q, qr, 1, &ux, &uy) &&
+                    far_corner_half_module(q, qr, 3, &vx, &vy);
+    bool found = have_vec && find_alignment_within(q, q->num_grids,
+                                                   ALIGNMENT_PATTERN_MAX_ERRORS,
+                                                   true, ux, uy, vx, vy);
+    if (!found && have_vec && size_confirmed != VERSION_BY_CORNERS &&
         qr->grid_size >= 45) {
-      /* Bleed that hid the size also thins the pattern's rings past what
-       * the search accepts, and shifts the finder edges its start point was
-       * drawn from.  Search once more from the finder centres, which bleed
-       * leaves in place, a little more leniently.  The centre module has
+      /* Bleed that shifted the finder corners also thins the pattern's rings
+       * past what the search accepts, and shifts the finder edges its start
+       * point was drawn from.  Search once more from the finder centres, which
+       * bleed leaves in place, a little more leniently.  The centre module has
        * frayed too, so the match's own centre stands, not its region's. */
       struct quirc_point edges = qr->align;
       affine_alignment(q, qr);
-      if (!find_alignment_within(q, q->num_grids, ALIGNMENT_BLEED_MAX_ERRORS))
+      if (!find_alignment_within(q, q->num_grids, ALIGNMENT_BLEED_MAX_ERRORS,
+                                 false, ux, uy, vx, vy))
         qr->align = edges;
     } else if (qr->align_region >= 0) {
       /* Use the centroid of the alignment region, not the seed point.
