@@ -29,6 +29,7 @@ k_quirc_binarize_pie:
     esp.vldbc.8.ip q7, a4, 0
     mv a4, a0               /* a4 = store pointer, a0 = load pointer */
     srli a5, a1, 1          /* a5 = pairs of 16-pixel blocks */
+    beqz a3, 4f             /* t_stride == 0: constant threshold */
     beqz a5, 2f
 1:
     esp.vldbc.8.xp q1, a2, a3
@@ -52,6 +53,29 @@ k_quirc_binarize_pie:
     esp.andq       q0, q0, q7
     esp.vst.128.ip q0, a4, 16
 3:
+    ret
+
+4:                          /* constant threshold (t_stride == 0) */
+    esp.vldbc.8.ip q1, a2, 0
+    beqz a5, 6f
+5:
+    esp.vld.128.ip q0, a0, 16
+    esp.vld.128.ip q2, a0, 16
+    esp.vcmp.lt.u8 q0, q0, q1
+    esp.vcmp.lt.u8 q2, q2, q1
+    esp.andq       q0, q0, q7
+    esp.andq       q2, q2, q7
+    esp.vst.128.ip q0, a4, 16
+    esp.vst.128.ip q2, a4, 16
+    addi a5, a5, -1
+    bnez a5, 5b
+6:
+    andi a1, a1, 1
+    beqz a1, 3b
+    esp.vld.128.ip q0, a0, 16
+    esp.vcmp.lt.u8 q0, q0, q1
+    esp.andq       q0, q0, q7
+    esp.vst.128.ip q0, a4, 16
     ret
     .size k_quirc_binarize_pie, .-k_quirc_binarize_pie
 

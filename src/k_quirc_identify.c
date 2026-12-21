@@ -840,6 +840,7 @@ static void binarize_from_block_levels(struct k_quirc *q, int gx, int gy,
   int16_t t_local[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
   int16_t t_block[THRESHOLD_MAX_GRID * THRESHOLD_MAX_GRID];
 
+  bool uniform = true;
   for (int idx = 0; idx < gx * gy; idx++) {
     int local = local_bin[idx];
     int dark = dark_bin[idx];
@@ -850,9 +851,25 @@ static void binarize_from_block_levels(struct k_quirc *q, int gx, int gy,
      * centre's threshold already clears anything brighter. */
     if (2 * dark > local)
       level = -1;
-    else if (white - local > THRESHOLD_SAME_LIGHT)
+    else if (white - local > THRESHOLD_SAME_LIGHT) {
       level = t * (2 * local + 1) / (2 * white + 1);
+      uniform = false;
+    }
     t_local[idx] = (int16_t)level;
+  }
+
+  /* Every block keeps the centre's threshold under even light, so skip the
+   * mesh fill and per-cell interpolation and binarize whole rows at once. */
+  if (uniform) {
+    int level = clamp_threshold(t + offset);
+    for (int y = 0; y < h; y++) {
+      quirc_pixel_t *row = pixels + y * w;
+      binarize_span(row, w, level);
+      if (cands && !(y & 1) && *overflow_y < 0)
+        finder_scan_binary_row(row, w, y, cands, max_cands, cand_count,
+                               overflow_y);
+    }
+    return;
   }
 
   /* Empty blocks take after the blocks around them, or failing any, the centre
@@ -1146,14 +1163,65 @@ static void region_corners(const struct k_quirc *q, int rcode,
   }
 }
 
+#define CORNER_ROW_CACHE 256
+
 static void find_region_corners(struct k_quirc *q, int rcode,
                                 const struct quirc_point *ref,
                                 struct quirc_point *corners) {
+  const struct quirc_region *reg = &q->regions[rcode];
+  int h = reg->y1 - reg->y0 + 1;
   struct corner_score score[4] = {{.best = -1}};
   struct quirc_point far = *ref;
 
   /* The point farthest from the reference, which is inside the stone, is a
-   * corner; the axis through the two picks out all four. */
+   * corner; the axis through the two picks out all four.  Cache each row's
+   * outermost pixels on the first pass so the second pass does not rescan
+   * the region from memory. */
+  if (h > 0 && h <= CORNER_ROW_CACHE) {
+    int16_t lx[CORNER_ROW_CACHE], rx[CORNER_ROW_CACHE];
+    for (int r = 0; r < h; r++) {
+      int y = reg->y0 + r;
+      const quirc_pixel_t *row = q->pixels + y * q->w;
+      int x0 = row_find_pixel(row, reg->x0, reg->x1, (quirc_pixel_t)rcode);
+      lx[r] = (int16_t)x0;
+      if (x0 < 0)
+        continue;
+      int x1 = row_find_pixel_back(row, reg->x1, x0, (quirc_pixel_t)rcode);
+      rx[r] = (int16_t)x1;
+      int dx0 = x0 - ref->x, dy = y - ref->y;
+      corner_offer(&score[0], dx0 * dx0 + dy * dy, x0, y, false);
+      int dx1 = x1 - ref->x;
+      corner_offer(&score[0], dx1 * dx1 + dy * dy, x1, y, false);
+    }
+    corner_take(&score[0], &far);
+    far.x -= ref->x;
+    far.y -= ref->y;
+
+    for (int i = 0; i < 4; i++) {
+      score[i].best = INT_MIN;
+      score[i].ties = 0;
+    }
+    for (int r = 0; r < h; r++) {
+      int x0 = lx[r];
+      if (x0 < 0)
+        continue;
+      int x1 = rx[r];
+      int y = reg->y0 + r;
+      int xs[2] = {x0, x1};
+      for (int i = 0; i < 2; i++) {
+        int up = xs[i] * far.x + y * far.y;
+        int rt = xs[i] * -far.y + y * far.x;
+        corner_offer(&score[0], up, xs[i], y, true);
+        corner_offer(&score[1], rt, xs[i], y, true);
+        corner_offer(&score[2], -up, xs[i], y, true);
+        corner_offer(&score[3], -rt, xs[i], y, true);
+      }
+    }
+    for (int i = 0; i < 4; i++)
+      corner_take(&score[i], &corners[i]);
+    return;
+  }
+
   region_corners(q, rcode, ref, true, score);
   corner_take(&score[0], &far);
   far.x -= ref->x;
@@ -1918,30 +1986,104 @@ static int fitness_line(const struct k_quirc *q, const struct sample_steps *s,
 }
 
 /* Concentric square rings around (cx, cy), dark or light as `ring_sign` gives
- * them from the centre out.  Each ring is a closed path from its top-left
- * cell, and the next one in starts a cell down the diagonal. */
+ * them from the centre out.  Walks the (2r+1)x(2r+1) patch row by row from a
+ * single 1/den division at the top-left corner, tracking 1/den along both axes
+ * with a Newton-Raphson step (falling back to a real divide near a vanishing
+ * denominator). */
+HOT_FUNC
 static int fitness_rings(const struct k_quirc *q, const float *c, int cx,
                          int cy, const int8_t *ring_sign, int rings) {
   struct sample_steps s;
-  struct cell_cursor k;
-  int score = 0;
 
   if (!sample_steps_at(c, cx + 0.5f, cy + 0.5f, &s))
     return 0;
-  cursor_set(&k, c, cx - (rings - 1), cy - (rings - 1));
 
-  for (int r = rings - 1; r > 0; r--) {
-    int ring = 0;
-    for (int dir = DIR_U; dir <= DIR_BACK_V; dir++)
-      ring += fitness_line(q, &s, &k, dir, 2 * r, false);
-    score += ring_sign[r] * ring;
+  const quirc_pixel_t *pixels = q->pixels;
+  const unsigned w = (unsigned)q->w;
+  const unsigned h = (unsigned)q->h;
+  const int xu = s.xu, xv = s.xv, yu = s.yu, yv = s.yv;
+  const int xu2 = 2 * xu, yu2 = 2 * yu;
+  const int xv2 = 2 * xv, yv2 = 2 * yv;
+  const int xuv = xu + xv, yuv = yu + yv;
+  const int xuv2 = 2 * xuv, yuv2 = 2 * yuv;
+  const int reach_x = s.reach_x, reach_y = s.reach_y;
+  const int max_cx = (int)w - 2 * reach_x - 1;
+  const int max_cy = (int)h - 2 * reach_y - 1;
+  const bool room_ok = (max_cx > 0) && (max_cy > 0);
 
-    k.nx += c[0] + c[1];
-    k.ny += c[3] + c[4];
-    k.den += c[6] + c[7];
+  const int rad = rings - 1;
+  const int side = 2 * rad + 1;
+  const float u0 = (float)(cx - rad) + 0.5f;
+  const float v0 = (float)(cy - rad) + 0.5f;
+  const float c0_s = c[0] * 65536.0f, c1_s = c[1] * 65536.0f;
+  const float c3_s = c[3] * 65536.0f, c4_s = c[4] * 65536.0f;
+  const float c6 = c[6], c7 = c[7];
+  const float abs_c6 = fabsf(c6), abs_c7 = fabsf(c7);
+
+  float row_nx = (c[0] * u0 + c[1] * v0 + c[2]) * 65536.0f;
+  float row_ny = (c[3] * u0 + c[4] * v0 + c[5]) * 65536.0f;
+  float row_den = c6 * u0 + c7 * v0 + 1.0f;
+  float row_inv = 1.0f / row_den;
+  int score = 0;
+
+  for (int j = 0; j < side; j++) {
+    if (j > 0) {
+      if (LIKELY(abs_c7 <= 0.05f * fabsf(row_den)))
+        row_inv *= 2.0f - row_den * row_inv;
+      else
+        row_inv = 1.0f / row_den;
+    }
+    int dy = abs(j - rad);
+    float nx = row_nx, ny = row_ny, den = row_den, inv = row_inv;
+    for (int i = 0; i < side; i++) {
+      if (i > 0) {
+        if (LIKELY(abs_c6 <= 0.05f * fabsf(den)))
+          inv *= 2.0f - den * inv;
+        else
+          inv = 1.0f / den;
+      }
+      float px = nx * inv;
+      float py = ny * inv;
+      if (LIKELY(fabsf(px) + fabsf(py) < 8192.0f * 65536.0f)) {
+        int ipx = (int)px;
+        int ipy = (int)py;
+        int fx = ipx + 32768 - xuv;
+        int fy = ipy + 32768 - yuv;
+        unsigned bx = (unsigned)((ipx >> 16) - reach_x);
+        unsigned by = (unsigned)((ipy >> 16) - reach_y);
+        int cell = 0;
+        if (LIKELY(room_ok && bx < (unsigned)max_cx && by < (unsigned)max_cy)) {
+          cell = dark_at(pixels, w, fx, fy) +
+                 dark_at(pixels, w, fx + xu2, fy + yu2) +
+                 dark_at(pixels, w, fx + xuv, fy + yuv) +
+                 dark_at(pixels, w, fx + xv2, fy + yv2) +
+                 dark_at(pixels, w, fx + xuv2, fy + yuv2);
+          cell = 2 * cell - 5;
+        } else {
+          for (int sy = 0; sy < 3; sy++) {
+            for (int sx = sy & 1; sx < 3; sx += 2) {
+              unsigned px_i = (unsigned)((fx + sx * xu) >> 16);
+              unsigned py_i = (unsigned)((fy + sx * yu) >> 16);
+              if (px_i < w && py_i < h)
+                cell += pixels[py_i * w + px_i] ? 1 : -1;
+            }
+            fx += xv;
+            fy += yv;
+          }
+        }
+        int dx = abs(i - rad);
+        int ring = dx > dy ? dx : dy;
+        score += ring_sign[ring] * cell;
+      }
+      nx += c0_s;
+      ny += c3_s;
+      den += c6;
+    }
+    row_nx += c1_s;
+    row_ny += c4_s;
+    row_den += c7;
   }
-
-  return score + ring_sign[0] * fitness_line(q, &s, &k, DIR_U, 1, false);
+  return score;
 }
 
 static int fitness_apat(const struct k_quirc *q, const float *c, int cx,
