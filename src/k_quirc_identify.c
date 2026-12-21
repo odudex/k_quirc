@@ -2216,7 +2216,9 @@ static void affine_alignment(const struct k_quirc *q, struct quirc_grid *qr) {
 }
 
 /* Better timing fit a neighbouring size needs before it replaces the
- * estimate, so that noise on a frame that fits no size changes nothing. */
+ * estimate, so that a near-tie keeps it.  A frame that fits no size can
+ * still clear the margin by chance; in testing those did not decode at the
+ * estimate either. */
 #define GRID_SIZE_MARGIN 0.05f
 
 /* The grid size from finder size against spacing is off by a version or two
